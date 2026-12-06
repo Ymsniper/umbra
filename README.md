@@ -133,6 +133,15 @@ Secure Boot, or simply skip the module.
 
 Load it **before** starting the tool; the backend is chosen once, at startup.
 
+After an update that changes `kmod/`, the module that is loaded is still the
+old one. With the tool closed, build it again and swap it:
+
+```bash
+cd kmod && make
+sudo rmmod suite_kmod
+sudo insmod suite_kmod.ko
+```
+
 Confirm which backend is live in the menu, or in the log:
 
 ```
@@ -171,9 +180,9 @@ does not wait for the answer.
 
 | Key | Action |
 |-----|--------|
-| `INSERT` | Toggle the settings menu. While open, the overlay takes mouse clicks; while closed, clicks pass through to the game. |
+| `INSERT` | Toggle the settings menu. While open, the overlay takes mouse clicks, and the aim assist, triggerbot and rapid fire stand down so the mouse is the menu's; while closed, clicks pass through to the game. |
 | `HOME` | Toggle the aim assist. |
-| `PAGE DOWN` | Mark the moment in `vis.log`, for a visibility verdict that looked wrong. |
+| `PAGE DOWN` | Mark the moment in `vis.log`, for a visibility verdict that looked wrong, and in `rapid.log`, for a shot that should not have come. |
 | `End` | Quit, with the overlay focused. `Ctrl-C` in the terminal also works. |
 
 Settings are edited in the menu and written to `settings.cfg` a few seconds
@@ -261,20 +270,53 @@ Pulls toward a target while the chosen mouse button is held.
 
 * **Target selection**: a bias slider between "closest to me" and "closest to
   the crosshair", so you can take the player behind the nearest one by pointing
-  at him.
+  at him. **Prefer low health** adds the health a player has left, weighed
+  against the most any enemy in view can have, so the one fewest shots from
+  dying is taken first. Off at 0.
 * **Smoothing**: a divisor mode and an inertia (EMA) mode.
 * **Stickiness**: keeps the current target unless a challenger is clearly
   better, instead of hopping between two enemies at similar angles.
 * **Bone selection**: head, chest, body or legs, aimed at the real joint when
   the skeleton resolves.
+* **Whole body**: aims at the body itself rather than at a point on it, the
+  same body the triggerbot shoots at. While the crosshair is on it, the aim
+  leaves it alone: your hand, the target's movement and the recoil all move it
+  freely. Once it slides off, the aim brings it back by the shortest way, onto
+  whichever part is nearest, and lets go once it is a set share of the way in
+  (**Pull in**). While it is bringing it back it also turns at the speed the
+  target is crossing your view, so a strafing player cannot outrun the pull.
+  At range, parts thinner than a couple of pixels are left out as places to
+  land, so it comes back onto the chest rather than a forearm. **Include legs**
+  decides whether the legs count as body; without them it is the head, the
+  torso and the arms, and the triggerbot, when it follows the aim, leaves the
+  legs alone too. Any single part can be aimed at the same way with **Whole
+  part, not a point**, and the body's size is the triggerbot's size scale, so
+  where the aim lets go is where the trigger fires.
 * **Prediction**: leads a moving target by its velocity. Without this the aim
   trails a moving head by a constant amount, because the position it was given
-  is already a frame old by the time the mouse moves.
+  is already a frame old by the time the mouse moves. For a shot that takes
+  time to arrive, **Shot speed** leads it by its flight as well, timed to where
+  the target will be; the triggerbot leads by the same, so it fires where the
+  aim is pointing. A shot that drops on the way is led as if it flew straight.
 * **Curved pull**: approaches the target on an arc rather than a straight line,
   since a dead-straight path is a shape no hand draws. Layers over either
   smoothing mode: it sets the shape of the path, smoothing still sets the rate.
   Lateral and vertical curvature, arc direction and a per-frame jitter are all
-  adjustable. Off by default. (After Witschel and Wressnegger, EuroSec 2020.)
+  adjustable, and the side can be left to chance: picked as each pull starts
+  and kept until it ends. Off by default. (After Witschel and Wressnegger,
+  EuroSec 2020.)
+* **Hand noise**: a smoothed pull holds the point to the pixel, which no hand
+  does. This moves the point the way a hand strays: a slow wander that always
+  comes back (about 0.15 degrees), a faint 8 to 12 Hz shake that quietens while
+  the aim is travelling, and noise on each move that grows with how hard it
+  pushes. Layered on either smoothing, and on the curve. **Amount** scales all
+  three. Off by default.
+* **Land short, then correct**: on a new target the first move stops 3 to 8
+  percent short of it, or one time in seven runs 2 to 8 percent past, and a
+  correction takes it the rest of the way a little over half way through the
+  time Fitts' law gives that distance; a quarter of the time a second one
+  takes what the first missed. Nudges smaller than 20 pixels have nothing to
+  miss and are left alone. Off by default.
 * **Quick scope**: releases the aim the instant you fire, so a sniper's recoil
   is yours to ride rather than something the assist fights. It re-arms on the
   next ADS press, or after a delay if you set one. Needs the aim held on right
@@ -282,6 +324,13 @@ Pulls toward a target while the chosen mouse button is held.
 * **Pause after a kill**: when the player the aim is pulling onto dies, the aim
   stops instead of moving on to the next closest one. It re-arms on the next
   press of the aim button, or after a delay if you set one. Off by default.
+* **Main weapon only**, once `offsets.cfg` has the inventory keys: with a
+  gadget, the specialization or anything else in the hand the aim lets go, so
+  a throw or a placement goes where you point it. A switch shows the moment it
+  begins, and on the way back the aim waits until the weapon is all the way
+  out. Taking the weapon back out under a held button is not a fresh press, so
+  it neither ends a pause after a kill nor re-arms a quick scope. Off by
+  default.
 
 ### Triggerbot
 <img width="910" height="404" alt="trigger" src="https://github.com/user-attachments/assets/f3b43775-d6e3-41c6-b5f9-bb093ab83bc5" />
@@ -305,6 +354,64 @@ crosshair, against the player's body.
 * **Arm delay** (after the button goes down), **reaction delay** (after the
   crosshair lands), **click duration** and **cooldown** are all adjustable.
 
+### Rapid fire
+
+For a gun that fires once a click, semi-automatic or worked by hand between
+shots: hold the left mouse button, or the right or the middle one, and it
+clicks the left for you until you let go.
+
+* **Every click is one the game takes.** The game reads its buttons once a
+  frame, and a press only counts as a new one if the button was up the frame
+  before. So each half of a click, down and up, is held longer than one of the
+  game's frames, as measured while it runs. That is what limits the rate: about
+  19 clicks a second at 60 frames a second, the full 30 at 120. The menu says so
+  when you ask for more.
+* **Clicks a second**, and a **random delay** in milliseconds on top: each
+  click comes earlier or later than the rate by an amount picked anew between
+  two ends you set, since no finger keeps time like a metronome. Negative is
+  earlier, and a click moved earlier is never let under what the game's frames
+  allow.
+* **Delay the first shot**: hold the button and the first click comes after a
+  wait, the same every time, so that raising the sights does not fire at once.
+* **Pause the aim between shots**: the aim lets go at each shot, so the kick is
+  yours to ride, and is back a set time before the next shot. When it lets go
+  and when it comes back are each moved by a pick of their own between two
+  ends, earlier or later. Only the pull stops, so it comes back to the same
+  target, and it goes by rapid fire's shots whichever button the aim is on.
+* Each number has a slider and a box to type it into.
+* The clicks stop with the button, though one already begun is finished, and
+  none are sent while the menu is open. The triggerbot waits while it fires.
+* **Main weapon only**, once `offsets.cfg` has the inventory keys: with a
+  gadget, the specialization or anything else in the hand it does not click,
+  and your own press goes through as it is. A switch shows the moment it
+  begins, so the clicks stop before the weapon is even away, and on the way
+  back they wait until it is all the way out. On by default; without the keys,
+  or with the box unticked, it clicks for anything.
+* **No shot of its own after the button is let go.** No click begins once the
+  button is up. One that began a moment before cannot be taken back, since the
+  game counts a press even when its release arrives in the same frame. And a
+  switch that bounces on its way up, which the left button's reading would
+  otherwise take for a second press, is not believed: a change back within
+  25 ms is waited out, as the system itself does.
+* **The log.** Each hold goes to `rapid.log` beside `settings.cfg`: how long
+  the button was down, when every click began and how long it stayed down, and
+  how long before the button was let go the last one began. `PAGE DOWN` marks
+  a shot that should not have come.
+* **Worked by the left button itself**, it needs the kernel module. A button
+  the hand holds down is already down: a click put through the same mouse
+  changes nothing, and a click from a second device is dropped for as long as
+  the first has the button down. So the module keeps your own left press from
+  the game for as long as rapid fire is on and the menu is closed, and the
+  clicks go out through a second pointer, a uinput device, which unlike the
+  module's own injection can be listed. It gives the button back by itself if
+  the tool stops asking, so a tool that hangs or dies does not leave the
+  button dead. While it is on, every left press is turned into clicks, outside
+  the game as well, unless it is kept to the main weapon and the inventory
+  keys are in: then only in a match, with the main weapon out. The right and
+  the middle button need none of this.
+
+Off by default.
+
 ### Visibility
 
 The engine decides what to draw every frame and stamps each mesh with the time
@@ -312,35 +419,55 @@ it last drew it, so reading that stamp answers whether a player can be seen far
 better than anything computed from outside: it is the same answer the game acted
 on, occlusion, culling and blown-open walls included.
 
-* **The clock.** A stamp means nothing without the time of the latest frame
-  drawn, and the newest stamp being written at the moment is exactly that: a
-  player drawn in that frame reads no age at all. Only stamps seen moving on,
-  by no more than the time that passed and in step with each other, count for
-  it, so what is left of a player being killed can never set it. While nobody
-  is drawn it runs on the wall clock. The world's own clock is the game
-  thread's, a few frames ahead of the stamps, so it only gives the frame time.
-* **The slack.** The tool reads at a rate of its own, so a player counts as
-  drawn for at least two of the game's own frames, measured as it runs. The
-  tolerance slider can ask for more than that, never less.
+* **Frames, not time.** A stamp is the time of one frame, so a player is being
+  drawn when their stamp belongs to one of the latest frames drawn: the newest
+  stamp seen being written, or one of the two before it. Only stamps seen moving
+  on count as frames, so what is left of a player being killed can never be
+  one.
+* **The game's own clock.** While nobody is drawn no stamp moves, and frames
+  still pass. The world's clock, the one the stamps are written from, says so:
+  it moves once a frame whoever is drawn, and stands still when the game does.
+  So a stall hides nobody, where a clock run on by the wall called everyone on
+  screen hidden for as long as it lasted. It is used while it keeps agreeing
+  with the stamps being written; without it the wall clock stands in, with two
+  frames of slack. The tolerance slider can add to either, never take away.
+* **One frame is not being seen.** A mesh coming into view is drawn for one
+  frame before the game has tested it against the walls, so turning toward a
+  player behind a wall stamps them once. It takes two different frames' stamps
+  to read as seen, which costs nothing when someone really steps out.
 * **Out of view.** Someone outside your view cannot be on your screen, so a fresh
   stamp on them was drawn for something else, their shadow for one, and they
   count as hidden.
-* **Steady.** A verdict has to hold for two frames before it changes, so a
+* **Steady.** A verdict has to hold for two passes before it changes, so a
   player in a doorway does not flicker between seen and hidden.
+* **The line of sight.** The game draws a player whenever any sliver of the box
+  it culls them by shows, so one who has just walked behind a wall stays drawn
+  for a moment, and one on the floor above is drawn through the ceiling for as
+  long as they stand there. With **Check the line of sight through the engine's
+  PhysX scene** on, as it is by default, a ray goes from the camera to each
+  player's head and another to their chest, through the game's own collision
+  scene: the shapes the game itself traces against. A player with both rays
+  stopped counts as hidden, and one with either clear as seen. Only a shape that
+  blocks the game's visibility channel stops a ray, glass never does, and what
+  the game no longer collides with, a wall blown open for one, no longer stops
+  one. The rays run on threads of their own, and each player's are cast again
+  every 25 to 40 ms. With the PhysX offsets missing from `offsets.cfg` the stamp
+  decides alone, as before.
 * **The log.** What it sees goes to `vis.log` beside `settings.cfg`: every
-  player's stamps once a second, and at once each verdict that turns, each
-  player leaving the list, and the clock being put right. `PAGE DOWN` marks a
-  moment that looked wrong, with everyone's stamps as they were.
+  player's stamps and verdict once a second, and at once each verdict that
+  turns, each player leaving the list, each stall of the game, and each mesh
+  drawn for a single frame. `PAGE DOWN` marks a moment that looked wrong, with
+  everyone as they were and how many of the verdicts PhysX decided.
 
 <img width="910" height="249" alt="visibility" src="https://github.com/user-attachments/assets/5f4dfb99-9d1b-4498-93db-89cb16cc9709" />
 
-Players who are not currently being drawn by the game are crossed out and faded,
-and the aim assist and triggerbot can each be told to ignore them.
+Players read as hidden are crossed out and faded, and the aim assist and
+triggerbot can each be told to ignore them.
 
-It is conservative by nature. The game draws a player whenever their bounding
-box is not wholly hidden, and that box is larger than the player, so someone
-just behind a corner or a low wall can still read as visible, and occlusion lags
-a frame or two. The engine also keeps a second stamp meant for being drawn on
+The stamp alone is conservative by nature, which is what the line of sight is
+for. The game draws a player whenever their bounding box is not wholly hidden,
+and that box is larger than the player, so someone just behind a corner or a
+low wall can still read as visible, and occlusion lags a frame or two. The engine also keeps a second stamp meant for being drawn on
 screen alone; the tool looks for it among the neighbouring fields, and the
 Visibility tab says which stamp it is reading. With ray-traced lighting the
 engine stamps every moving thing within 50 m every frame, walls or not; players
@@ -405,7 +532,11 @@ src/
   outline.hpp           the outline: the body's mask and the edge traced round it
   body.hpp              a player's mesh, read once and posed on the live bones
   hitbox.hpp            the shot's line against tubes along the bones
+  hand.hpp              the aim's hand noise and first reach
+  fire.hpp              rapid fire: when each click goes down and comes up
   visibility.hpp        render stamps, which of them say what time it is, the view test
+  drawn.hpp             what a character is drawn as: its mesh, or the prop it became
+  physx_los.hpp         line of sight through the game's PhysX collision scene
   global.hpp            state shared between reader and render threads
   structs.hpp           engine types and world-to-screen projection
   skeleton.hpp          bone hierarchy composition
@@ -417,6 +548,8 @@ src/
   runtime_offsets.hpp   offsets.cfg loader
   gobjects_direct.hpp   object array decoding
   gobjemu.hpp           runs the instructions in gobjects.code
+test/
+  hand_test.cpp         offline checks for hand.hpp
 kmod/
   suite_kmod.c          kernel module: memory reads and mouse injection
   suite_kmod.h          shared ioctl contract

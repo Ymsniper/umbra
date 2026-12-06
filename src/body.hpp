@@ -507,6 +507,7 @@ inline bool partWanted(int part, uint8_t p) {
         case hit::pChest: return p == kNeck || p == kChest;
         case hit::pBody:  return p == kNeck || p == kChest || p == kBelly;
         case hit::pLegs:  return p == kLeg;
+        case hit::pUpper: return p != kNone && p != kLeg;
         default:          return p != kNone;
     }
 }

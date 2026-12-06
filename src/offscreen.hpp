@@ -45,12 +45,13 @@ inline std::unordered_map<uintptr_t, Track>& tracks() {
 }
 
 // 0 Light, 1 Medium, 2 Heavy, -1 not known. Only a max health near one of the
-// three class totals counts: with the health component unreadable the value is
-// a placeholder, and naming a class from it would name the wrong one.
+// three class totals (kClassMaxHealth) counts: with the health component
+// unreadable the value is a placeholder, and naming a class from it would name
+// the wrong one. Near is under 30, less than half the 75 between two totals,
+// so no value can name two classes.
 inline int classOf(double maxHp) {
-    static const double totals[3] = {150.0, 250.0, 350.0};
     for (int i = 0; i < 3; i++)
-        if (std::fabs(maxHp - totals[i]) <= 40.0) return i;
+        if (std::fabs(maxHp - kClassMaxHealth[i]) < 30.0) return i;
     return -1;
 }
 

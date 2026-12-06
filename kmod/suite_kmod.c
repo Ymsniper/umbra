@@ -27,6 +27,9 @@
 #include <linux/input.h>
 #include <linux/spinlock.h>
 #include <linux/device.h>
+#include <linux/jiffies.h>
+#include <linux/percpu.h>
+#include <linux/irqflags.h>
 
 #include "suite_kmod.h"
 
@@ -102,25 +105,73 @@ out:
  * that device's identity and creates no new node.
  *
  * Locking: suite_lock protects suite_target. It is NEVER held across
- * input_report_rel(), because that dispatches back into suite_event() (under the
- * device's event_lock) which also takes suite_lock - holding it across would
+ * input_report_rel(), because that dispatches back into suite_filter() (under
+ * the device's event_lock) which also takes suite_lock - holding it across would
  * invert the lock order and deadlock. Instead we take a device reference under
  * the lock, drop it, inject, then release the reference.
  */
 static DEFINE_SPINLOCK(suite_lock);
 static struct input_dev *suite_target;
 
-static void suite_event(struct input_handle *handle, unsigned int type,
-			unsigned int code, int value)
-{
-	/* follow the pointer the user is actually moving */
-	if (type == EV_REL && (code == REL_X || code == REL_Y) && value != 0) {
-		unsigned long flags;
+/* ── the hand's own left button: see SUITE_HOLD in suite_kmod.h ─────────────
+ *
+ * All under suite_lock. suite_hold_on with suite_hold_until is the asking, and
+ * suite_hold_owner the file that asked, so that closing it ends the asking.
+ * suite_hold is the button as the hand has it and whether its press was kept.
+ *
+ * suite_injecting marks a click of the module's own on its way through the
+ * filter. It is per CPU and set with interrupts off: a report from the hand
+ * could only reach the filter on this CPU from an interrupt, so it is never
+ * taken for the module's, and one on another CPU does not see the mark.
+ */
+static bool suite_hold_on;
+static unsigned long suite_hold_until;
+static struct file *suite_hold_owner;
+static struct suite_hold_state suite_hold;
+static DEFINE_PER_CPU(int, suite_injecting);
 
-		spin_lock_irqsave(&suite_lock, flags);
-		suite_target = handle->dev;
-		spin_unlock_irqrestore(&suite_lock, flags);
+/* A filter and not a plain event handler: a handler may be only one of the
+ * two, and the left button has to be kept from the handlers after this one.
+ * Called with the device's event_lock held and interrupts off. */
+static bool suite_filter(struct input_handle *handle, unsigned int type,
+			 unsigned int code, int value)
+{
+	unsigned long flags;
+	bool eat;
+
+	if (type == EV_REL) {
+		/* follow the pointer the user is actually moving */
+		if ((code == REL_X || code == REL_Y) && value != 0) {
+			spin_lock_irqsave(&suite_lock, flags);
+			suite_target = handle->dev;
+			spin_unlock_irqrestore(&suite_lock, flags);
+		}
+		return false;
 	}
+
+	/* value 2 is autorepeat, which says nothing new about the button */
+	if (type != EV_KEY || code != BTN_LEFT || (value != 0 && value != 1))
+		return false;
+	if (__this_cpu_read(suite_injecting))
+		return false;
+
+	spin_lock_irqsave(&suite_lock, flags);
+	eat = suite_hold_step(&suite_hold,
+			      suite_hold_on &&
+			      time_before(jiffies, suite_hold_until),
+			      value);
+	spin_unlock_irqrestore(&suite_lock, flags);
+	return eat;
+}
+
+/* The tool's own uinput pointer is a relative pointer like any other and would
+ * be bound with the rest. Its clicks are the tool's, not the hand's: kept by
+ * the filter they would go nowhere, and injected motion must never be sent
+ * through it. */
+static bool suite_match(struct input_handler *handler, struct input_dev *dev)
+{
+	return !(dev->id.vendor == SUITE_PUPPET_VENDOR &&
+		 dev->id.product == SUITE_PUPPET_PRODUCT);
 }
 
 static int suite_connect(struct input_handler *handler, struct input_dev *dev,
@@ -141,7 +192,7 @@ static int suite_connect(struct input_handler *handler, struct input_dev *dev,
 	err = input_register_handle(handle);
 	if (err)
 		goto free;
-	err = input_open_device(handle);   /* required to receive suite_event */
+	err = input_open_device(handle);   /* required to receive suite_filter */
 	if (err)
 		goto unregister;
 
@@ -187,7 +238,8 @@ static const struct input_device_id suite_ids[] = {
 MODULE_DEVICE_TABLE(input, suite_ids);
 
 static struct input_handler suite_input_handler = {
-	.event      = suite_event,
+	.filter     = suite_filter,
+	.match      = suite_match,
 	.connect    = suite_connect,
 	.disconnect = suite_disconnect,
 	.name       = "suite_kmod",
@@ -232,10 +284,48 @@ static long suite_click(struct suite_click_req *req)
 	if (!dev)
 		return -ENODEV;
 
+	/* Marked as the module's own on this CPU for as long as it is in the
+	 * filter, with interrupts off so that nothing from the hand can come
+	 * through the filter here in the meantime. */
+	local_irq_save(flags);
+	__this_cpu_write(suite_injecting, 1);
 	input_report_key(dev, BTN_LEFT, req->down ? 1 : 0);
 	input_sync(dev);
+	__this_cpu_write(suite_injecting, 0);
+	local_irq_restore(flags);
 
 	put_device(&dev->dev);
+	return 0;
+}
+
+static void suite_hold_ask(struct file *f, struct suite_hold_req *req)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&suite_lock, flags);
+	if (req->arm) {
+		suite_hold_on    = true;
+		suite_hold_until = jiffies + msecs_to_jiffies(SUITE_HOLD_MS);
+		suite_hold_owner = f;
+	} else if (!suite_hold_owner || suite_hold_owner == f) {
+		suite_hold_on    = false;
+		suite_hold_owner = NULL;
+	}
+	req->down = (suite_hold.finger && suite_hold.eaten) ? 1 : 0;
+	spin_unlock_irqrestore(&suite_lock, flags);
+}
+
+/* Whoever asked for the left button to be kept has gone, tidily or not. */
+static int suite_release(struct inode *inode, struct file *f)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&suite_lock, flags);
+	if (suite_hold_owner == f) {
+		suite_hold_on    = false;
+		suite_hold_owner = NULL;
+	}
+	spin_unlock_irqrestore(&suite_lock, flags);
 	return 0;
 }
 
@@ -244,6 +334,7 @@ static long suite_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	struct suite_read_req req;
 	struct suite_move_req mreq;
 	struct suite_click_req creq;
+	struct suite_hold_req hreq;
 	int status;
 	unsigned long flags;
 
@@ -263,6 +354,14 @@ static long suite_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 			return -EFAULT;
 		return suite_click(&creq);
 
+	case SUITE_HOLD:
+		if (copy_from_user(&hreq, (void __user *)arg, sizeof(hreq)))
+			return -EFAULT;
+		suite_hold_ask(f, &hreq);
+		if (copy_to_user((void __user *)arg, &hreq, sizeof(hreq)))
+			return -EFAULT;
+		return 0;
+
 	case SUITE_MOUSE_STATUS:
 		spin_lock_irqsave(&suite_lock, flags);
 		status = suite_target ? 1 : 0;
@@ -280,6 +379,7 @@ static const struct file_operations suite_fops = {
 	.owner          = THIS_MODULE,
 	.unlocked_ioctl = suite_ioctl,
 	.compat_ioctl   = suite_ioctl,
+	.release        = suite_release,
 };
 
 static struct miscdevice suite_dev = {
@@ -326,4 +426,4 @@ module_exit(suite_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("access_process_vm memory-read backend for the external");
-MODULE_VERSION("1.0");
+MODULE_VERSION("1.1");

@@ -5,6 +5,7 @@
 // launch. Game offsets are separate and live in offsets.cfg.
 #include "global.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -63,7 +64,11 @@ inline std::map<std::string, SettingRef> settingFields() {
         {"aim_enabled",    {SettingRef::BOOL,  &g_aimEnabled}},
         {"aim_button",     {SettingRef::INT,   &g_aimButton}},
         {"aim_bone",       {SettingRef::INT,   &g_aimBone}},
+        {"aim_zone",       {SettingRef::BOOL,  &g_aimZone}},
+        {"aim_zone_depth", {SettingRef::FLOAT, &g_aimZoneDepth}},
+        {"aim_legs",       {SettingRef::BOOL,  &g_aimLegs}},
         {"esp_skeleton",   {SettingRef::BOOL,  &g_espSkeleton}},
+        {"esp_prop_skeleton", {SettingRef::BOOL, &g_espPropSkeleton}},
         {"esp_outline",       {SettingRef::BOOL,  &g_espOutline}},
         {"esp_outline_width", {SettingRef::FLOAT, &g_espOutlineWidth}},
         {"esp_outline_fill",  {SettingRef::INT,   &g_espOutlineFill}},
@@ -73,6 +78,7 @@ inline std::map<std::string, SettingRef> settingFields() {
         {"aim_ignore_spectators", {SettingRef::BOOL, &g_aimIgnoreSpectators}},
         {"aim_head_lift",  {SettingRef::FLOAT, &g_aimHeadLift}},
         {"aim_target_bias",{SettingRef::FLOAT, &g_aimTargetBias}},
+        {"aim_weak_bias",  {SettingRef::FLOAT, &g_aimWeakBias}},
         {"aim_sticky",     {SettingRef::BOOL,  &g_aimSticky}},
         {"aim_stickiness", {SettingRef::FLOAT, &g_aimStickiness}},
         {"aim_dist_fov",   {SettingRef::BOOL,  &g_aimDistFov}},
@@ -88,6 +94,20 @@ inline std::map<std::string, SettingRef> settingFields() {
         {"trig_delay_ms",  {SettingRef::INT,   &g_trigDelayMs}},
         {"trig_hold_ms",   {SettingRef::INT,   &g_trigHoldMs}},
         {"trig_cooldown",  {SettingRef::INT,   &g_trigCooldownMs}},
+        {"rapid_enabled",  {SettingRef::BOOL,  &g_rapidEnabled}},
+        {"rapid_button",   {SettingRef::INT,   &g_rapidButton}},
+        {"rapid_rate",     {SettingRef::FLOAT, &g_rapidRate}},
+        {"rapid_start",    {SettingRef::BOOL,  &g_rapidStart}},
+        {"rapid_start_ms", {SettingRef::INT,   &g_rapidStartMs}},
+        {"rapid_delay_from_ms", {SettingRef::INT, &g_rapidDelayFrom}},
+        {"rapid_delay_to_ms",   {SettingRef::INT, &g_rapidDelayTo}},
+        {"rapid_aim_rest",        {SettingRef::BOOL, &g_rapidAimRest}},
+        {"rapid_rest_from_ms",    {SettingRef::INT,  &g_rapidRestOffFrom}},
+        {"rapid_rest_to_ms",      {SettingRef::INT,  &g_rapidRestOffTo}},
+        {"rapid_resume_ms",       {SettingRef::INT,  &g_rapidRestLeadMs}},
+        {"rapid_resume_from_ms",  {SettingRef::INT,  &g_rapidRestLeadFrom}},
+        {"rapid_resume_to_ms",    {SettingRef::INT,  &g_rapidRestLeadTo}},
+        {"rapid_main_only",       {SettingRef::BOOL, &g_rapidMainOnly}},
         {"trig_skeleton",  {SettingRef::BOOL,  &g_trigSkeleton}},
         {"trig_skel_part", {SettingRef::INT,   &g_trigSkelPart}},
         {"trig_size_scale",{SettingRef::FLOAT, &g_trigSizeScale}},
@@ -95,21 +115,30 @@ inline std::map<std::string, SettingRef> settingFields() {
         {"trig_mesh",      {SettingRef::BOOL,  &g_trigMesh}},
         {"aim_predict",    {SettingRef::BOOL,  &g_aimPredict}},
         {"aim_lead_ms",    {SettingRef::FLOAT, &g_aimLeadMs}},
+        {"aim_shot_speed", {SettingRef::FLOAT, &g_aimShotSpeed}},
         {"aim_curve",      {SettingRef::BOOL,  &g_aimCurve}},
         {"aim_curve_x",    {SettingRef::FLOAT, &g_aimCurveX}},
         {"aim_curve_y",    {SettingRef::FLOAT, &g_aimCurveY}},
         {"aim_curve_above",{SettingRef::BOOL,  &g_aimCurveAbove}},
+        {"aim_curve_random",{SettingRef::BOOL, &g_aimCurveRandom}},
         {"aim_curve_jitter",{SettingRef::FLOAT,&g_aimCurveJitter}},
+        {"aim_noise",      {SettingRef::BOOL,  &g_aimNoise}},
+        {"aim_noise_amt",  {SettingRef::FLOAT, &g_aimNoiseAmt}},
+        {"aim_reach",      {SettingRef::BOOL,  &g_aimReach}},
         {"aim_quickscope", {SettingRef::BOOL,  &g_aimQuickScope}},
         {"aim_quick_restore_ms", {SettingRef::INT, &g_aimQuickRestoreMs}},
         {"aim_kill_pause",       {SettingRef::BOOL, &g_aimKillPause}},
         {"aim_kill_restore_ms",  {SettingRef::INT,  &g_aimKillRestoreMs}},
+        {"aim_lost_wait",        {SettingRef::BOOL, &g_aimLostWait}},
+        {"aim_lost_wait_ms",     {SettingRef::INT,  &g_aimLostWaitMs}},
+        {"aim_main_only",        {SettingRef::BOOL, &g_aimMainOnly}},
         {"aim_visible_only",  {SettingRef::BOOL, &g_aimVisibleOnly}},
         {"trig_visible_only", {SettingRef::BOOL, &g_trigVisibleOnly}},
         {"vis_style",         {SettingRef::INT,  &g_visStyle}},
         {"vis_dim_alpha",     {SettingRef::INT,  &g_visDimAlpha}},
         {"vis_x_thick",       {SettingRef::FLOAT,&g_visXThick}},
         {"vis_tolerance",     {SettingRef::FLOAT,&g_visTolerance}},
+        {"vis_physx",         {SettingRef::BOOL, &g_visPhysX}},
         {"sonar_enabled",  {SettingRef::BOOL,  &g_sonarEnabled}},
         {"sonar_range",    {SettingRef::FLOAT, &g_sonarRange}},
         {"sonar_alpha",    {SettingRef::INT,   &g_sonarAlpha}},
@@ -169,6 +198,18 @@ inline bool loadSettings(const char* path = nullptr) {
     // A settings file from a build that had a third aiming mode, the human
     // hand, can still ask for it; inertia is the nearest of the two left.
     if (g_aimSmoothMode < 0 || g_aimSmoothMode > 1) g_aimSmoothMode = 1;
+    if (g_aimBone < 0 || g_aimBone > 4) g_aimBone = 1;
+    g_aimZoneDepth = std::clamp(g_aimZoneDepth, 0.f, 0.9f);
+    g_rapidRate    = std::clamp(g_rapidRate, 1.f, 30.f);
+    if (g_rapidButton < 0 || g_rapidButton > 2) g_rapidButton = 0;
+    g_rapidStartMs   = std::clamp(g_rapidStartMs, 0, 5000);
+    g_rapidDelayFrom = std::clamp(g_rapidDelayFrom, -1000, 1000);
+    g_rapidDelayTo   = std::clamp(g_rapidDelayTo, -1000, 1000);
+    g_rapidRestOffFrom  = std::clamp(g_rapidRestOffFrom, -1000, 1000);
+    g_rapidRestOffTo    = std::clamp(g_rapidRestOffTo, -1000, 1000);
+    g_rapidRestLeadMs   = std::clamp(g_rapidRestLeadMs, 0, 1000);
+    g_rapidRestLeadFrom = std::clamp(g_rapidRestLeadFrom, -1000, 1000);
+    g_rapidRestLeadTo   = std::clamp(g_rapidRestLeadTo, -1000, 1000);
     printf("[settings] loaded %d value(s) from %s\n", n, path);
     return n > 0;
 }

@@ -12,6 +12,8 @@
 #include "settings.hpp"
 #include "body.hpp"
 #include "gobjects_direct.hpp"
+#include "drawn.hpp"
+#include "physx_los.hpp"
 #include <cstdarg>
 #include <cstdio>
 #include <sys/stat.h>
@@ -186,6 +188,38 @@ inline WorldClock readWorldClock(const Mem& mem, uintptr_t component) {
     return c;
 }
 
+// A component's render stamps: the derived one and the fields either side of
+// it, in one read. One of the neighbours is the same time but only for being
+// drawn on screen, which is the one worth believing; visibility.hpp decides
+// which by watching them rather than by assuming an order.
+inline bool heldStamps(const Mem& mem, uintptr_t comp, vis::Sample& out) {
+    if (!g_off.Mesh_LastRenderTime) return false;
+    float raw[vis::kNeighbours] = {0, 0, 0, 0, 0};
+    const uintptr_t at = comp + g_off.Mesh_LastRenderTime + vis::kOffsets[0];
+    if (!mem.read_raw(at, raw, sizeof raw)) return false;
+    // Kept for every component stamps are read from: a player's mesh, the
+    // parts that draw their body, a prop.
+    static std::map<uintptr_t, vis::Sample> s_lrt;
+    if (s_lrt.size() > 1024) s_lrt.clear();
+    vis::Sample& held = s_lrt[comp];
+    for (int i = 0; i < vis::kNeighbours; i++) {
+        const float v = raw[i];
+        if (!std::isfinite(v) || v <= 0.f || v >= 1e7f) continue;
+        // Rises normally; a large drop is the level clock restarting on
+        // a round change, which has to be taken rather than ignored.
+        if (v > held.v[i] || v < held.v[i] - 5.0f) held.v[i] = v;
+    }
+    out = held;
+    return true;
+}
+
+inline void readStamps(const Mem& mem, uintptr_t comp, EntityData& ent) {
+    vis::Sample s;
+    if (!heldStamps(mem, comp, s)) return;
+    ent.renderStamps = s;
+    ent.lastRenderTime = s.v[2];
+}
+
 // Bone reading
 inline void readBones(const Mem& mem, uintptr_t pawn, EntityData& ent) {
     using namespace offsets;
@@ -223,29 +257,8 @@ inline void readBones(const Mem& mem, uintptr_t pawn, EntityData& ent) {
     // memory holds now.
     if ((mesh & 7) || !mem.vtableInModule(mem.readPtr(mesh))) return;
     g_clockMesh = mesh;
-
-    if (g_off.Mesh_LastRenderTime) {
-        // The derived stamp and the fields either side of it, in one read. One
-        // of the neighbours is the same time but only for being drawn on
-        // screen, which is the one worth believing; visibility.hpp decides
-        // which by watching them rather than by assuming an order.
-        float raw[vis::kNeighbours] = {0, 0, 0, 0, 0};
-        const uintptr_t at = mesh + g_off.Mesh_LastRenderTime + vis::kOffsets[0];
-        if (mem.read_raw(at, raw, sizeof raw)) {
-            static std::map<uintptr_t, vis::Sample> s_lrt;
-            vis::Sample& held = s_lrt[pawn];
-            for (int i = 0; i < vis::kNeighbours; i++) {
-                const float v = raw[i];
-                if (!std::isfinite(v) || v <= 0.f || v >= 1e7f) continue;
-                // Rises normally; a large drop is the level clock restarting on
-                // a round change, which has to be taken rather than ignored.
-                if (v > held.v[i] || v < held.v[i] - 5.0f) held.v[i] = v;
-            }
-            ent.renderStamps = held;
-            ent.lastRenderTime = held.v[2];
-            if (s_lrt.size() > 256) s_lrt.clear();
-        }
-    }
+    ent.mesh = mesh;
+    readStamps(mem, mesh, ent);
 
     if (!g_off.Mesh_BoneArray || !g_off.Mesh_ComponentToWorld) return;
     uintptr_t data = mem.readPtr(mesh + g_off.Mesh_BoneArray);
@@ -1212,21 +1225,253 @@ inline bool worldStillValid(const Mem& mem, uintptr_t ctrl) {
     return true;
 }
 
-// What visibility saw, in vis.log beside settings.cfg: every player's stamps a
-// second, and at once whatever has gone wrong before: someone leaving the list,
-// a verdict turning, a stamp reading ahead of now, the clock put back, and
-// PAGE DOWN pressed over a verdict that looked wrong. A match played is then
-// enough to see why, with nothing pasted.
-struct VisLog {
+// How `drawn.hpp` reads a character's components out of the running game.
+struct LevelSource : lvl::Source {
+    const Mem& mem;
+    explicit LevelSource(const Mem& m) : mem(m) {}
+    bool read(uintptr_t addr, void* buf, size_t n) const override { return mem.read_raw(addr, buf, n); }
+    uintptr_t base() const override { return mem.modbase; }
+};
+
+inline lvl::Keys levelKeys() {
+    lvl::Keys k;
+    k.proxy = g_off.Primitive_SceneProxy;
+    k.staticMesh = g_off.UStaticMeshComponent_StaticMesh;
+    k.vtMesh = g_off.VT_StaticMesh;
+    k.owned = g_off.AActor_OwnedComponents;
+    k.bounds = g_off.USceneComponent_Bounds;
+    return k;
+}
+
+// Which of a sample's fields is the on-screen stamp, as the judge last
+// decided, and the newest frame's time by its clock then, 0 until it has one.
+// What a character is drawn as is told by what of theirs was last drawn on
+// screen; the other stamp is written for the shadows too, and a body a prop
+// hides goes on being drawn into them.
+inline int g_onScreenField = 2;
+inline double g_stampNow = 0.0;
+
+// What else of a character's own is drawn is found by walking what it owns,
+// a read for every component, and that changes only when a part or a prop
+// comes or goes. So the walk is done again this often, in seconds, and what
+// it found is checked each frame by its proxy in between.
+inline constexpr double kLookEvery = 0.5;
+
+// What a character is drawn as (lvl::drawnOf). Its body is its own mesh and
+// the other meshes of its class in the renderer, stamped by the freshest of
+// them, field by field: some skins keep the main mesh in the renderer and
+// never draw it, drawing the body through the others, its bones still posing
+// them. A prop (lvl::propInPlace) is stamped instead, with the lines, the aim
+// and the shot going by its box; its bones go on posing the person under it,
+// and are kept for drawing them where that is asked for.
+inline void readDrawn(const Mem& mem, uintptr_t pawn, EntityData& ent) {
+    ent.prop = 0;
+    ent.drawnParts = 0;
+    ent.propOwnMesh = false;
+    ent.propParts = 0;
+    ent.propOutFor = 0.f;
+    // `since`: the newest frame's time when this mesh was first looked at;
+    // `outAt` and `outWall`: when it was seen out of the renderer, by that
+    // clock and by the wall's, while it is out; `spawned`: when the character
+    // came into the list or back from the dead.
+    struct Look {
+        lvl::Drawn d;
+        uintptr_t mesh = 0;
+        std::chrono::steady_clock::time_point at{}, outWall{}, spawned{};
+        double since = 0.0, outAt = 0.0;
+        bool out = false, dead = false;
+    };
+    static std::unordered_map<uintptr_t, Look> s_looks;
+    if (s_looks.size() > 256) s_looks.clear();
+    const auto now = std::chrono::steady_clock::now();
+    if (ent.health <= 0.0) {
+        if (const auto it = s_looks.find(pawn); it != s_looks.end()) {
+            it->second.out = false;
+            it->second.dead = true;
+        }
+        return;
+    }
+    if (!ent.mesh || !g_off.Primitive_SceneProxy) return;
+    const LevelSource src(mem);
+    const lvl::Keys keys = levelKeys();
+    const auto fresh = s_looks.find(pawn) == s_looks.end();
+    Look& look = s_looks[pawn];
+    if (fresh || look.dead) {
+        look.spawned = now;
+        look.dead = false;
+    }
+    const bool own = mem.readPtr(ent.mesh + g_off.Primitive_SceneProxy) != 0;
+    // Walked again as its own mesh goes out of the renderer, and each frame it
+    // stays out until a prop is found: a prop comes as the mesh goes.
+    if (look.mesh != ent.mesh || look.at == std::chrono::steady_clock::time_point{}
+        || std::chrono::duration<double>(now - look.at).count() >= kLookEvery
+        || (!own && (!look.out || !look.d.prop))) {
+        if (look.mesh != ent.mesh) {
+            look.since = 0.0;
+            look.out = false;
+        }
+        look.d = lvl::drawnOf(src, keys, pawn, ent.mesh);
+        look.mesh = ent.mesh;
+        look.at = now;
+    }
+    // A clock gone back is a new level's, and what was first looked at in
+    // the old one was not looked at in this one.
+    if (look.since <= 0.0 || look.since > g_stampNow + 5.0) look.since = g_stampNow;
+    const int f = std::clamp(g_onScreenField, 0, vis::kNeighbours - 1);
+    const vis::Sample main = ent.renderStamps;
+    vis::Sample others{};
+    std::vector<uintptr_t> drawing;
+    for (uintptr_t c : look.d.parts) {
+        vis::Sample s;
+        if (!mem.readPtr(c + g_off.Primitive_SceneProxy) || !heldStamps(mem, c, s)) continue;
+        for (int i = 0; i < vis::kNeighbours; i++) others.v[i] = std::max(others.v[i], s.v[i]);
+        drawing.push_back(c);
+    }
+    const int parts = (int)drawing.size();
+    vis::Sample body = main;
+    for (int i = 0; i < vis::kNeighbours && parts; i++) body.v[i] = std::max(main.v[i], others.v[i]);
+    if (own) look.out = false;
+    else if (!look.out) {
+        look.out = true;
+        look.outWall = now;
+        look.outAt = g_stampNow;
+    }
+    lvl::BodyState bs;
+    bs.self = ent.isSelf;
+    bs.spawnedFor = std::chrono::duration<double>(now - look.spawned).count();
+    bs.mainThere = own;
+    bs.outAt = look.out ? look.outAt : 0.0;
+    bs.mainOn = main.v[f];
+    bs.others = parts > 0;
+    bs.othersOn = others.v[f];
+    double box[6];
+    vis::Sample prop{};
+    if (look.since > 0.0 && look.d.prop && lvl::propStill(src, keys, look.d.prop, box) && heldStamps(mem, look.d.prop, prop)
+        && lvl::propInPlace(prop.v[f], look.since, bs)) {
+        ent.prop = look.d.prop;
+        ent.propAt = {box[0], box[1], box[2]};
+        ent.propHalf = {box[3], box[4], box[5]};
+        ent.propOwnMesh = own;
+        ent.propParts = parts;
+        ent.propOutFor = look.out ? (float)std::chrono::duration<double>(now - look.outWall).count() : 0.f;
+        ent.mesh = look.d.prop;
+        ent.renderStamps = prop;
+        ent.lastRenderTime = prop.v[2];
+        return;
+    }
+    if (!parts) return;
+    // Said in the log where its own mesh is out of the renderer and the others
+    // draw the body.
+    if (!own) ent.drawnParts = parts;
+    ent.renderStamps = body;
+    ent.lastRenderTime = body.v[2];
+}
+
+
+// For the log: what a character owns that is in the renderer, and how long
+// before `now` each was last drawn on screen, read from `field`. A component
+// is in the renderer when its proxy is an object of the game's own; meshes of
+// the character's own mesh's class and static meshes are told apart, anything
+// else is given by where its class sits in the image.
+inline std::string drawnInventory(const Mem& mem, uintptr_t pawn, const FVector& root, int field, double now) {
+    const uintptr_t mesh = (pawn && g_off.APawn_Mesh) ? mem.readPtr(pawn + g_off.APawn_Mesh) : 0;
+    const lvl::Keys k = levelKeys();
+    const LevelSource src(mem);
+    std::vector<uintptr_t> comps;
+    if (!mesh || !g_off.Primitive_SceneProxy || !g_off.Mesh_LastRenderTime || !lvl::ownedBy(src, pawn, k.owned, comps))
+        return "what it owns could not be read";
+    const uintptr_t cls = mem.readPtr(mesh);
+    field = std::clamp(field, 0, vis::kNeighbours - 1);
+    // Seconds since, or kNever for a stamp that is not a time.
+    constexpr double kNever = -1e9;
+    auto ago = [&](uintptr_t c) {
+        float raw[vis::kNeighbours] = {0, 0, 0, 0, 0};
+        if (!mem.read_raw(c + g_off.Mesh_LastRenderTime + vis::kOffsets[0], raw, sizeof raw)) return kNever;
+        const float s = raw[field];
+        return (std::isfinite(s) && s > 0.f && s < 1e7f) ? std::max(0.0, now - (double)s) : kNever;
+    };
+    auto inRenderer = [&](uintptr_t c) {
+        const uintptr_t proxy = mem.readPtr(c + g_off.Primitive_SceneProxy);
+        return proxy && !(proxy & 7) && !mem.vtableInModule(proxy) && mem.vtableIsReal(mem.readPtr(proxy));
+    };
+    auto when = [&](double s) {
+        char b[32];
+        if (s <= kNever) return std::string("never");
+        snprintf(b, sizeof b, "%.1f s ago", s);
+        return std::string(b);
+    };
+    char b[256];
+    std::string out;
+    snprintf(b, sizeof b, "it owns %zu components; its mesh is %s, on screen %s", comps.size(),
+             inRenderer(mesh) ? "in the renderer" : "not in the renderer", when(ago(mesh)).c_str());
+    out += b;
+    int parts = 0, statics = 0, others = 0;
+    double partsAgo = kNever, most = -1.0, bigAgo = kNever, big[6] = {0, 0, 0, 0, 0, 0};
+    std::string otherList;
+    for (uintptr_t c : comps) {
+        if (c == mesh) continue;
+        const uintptr_t vt = mem.readPtr(c);
+        if (!mem.vtableInModule(vt) || !inRenderer(c)) continue;
+        if (vt == cls) {
+            parts++;
+            const double a = ago(c);
+            if (a > kNever && (partsAgo <= kNever || a < partsAgo)) partsAgo = a;
+            continue;
+        }
+        double bx[6];
+        const bool boxed = k.bounds && mem.read_raw(c + k.bounds, bx, sizeof bx) && lvl::boxFine(bx);
+        const uintptr_t sm = k.staticMesh ? mem.readPtr(c + k.staticMesh) : 0;
+        if (sm && !(sm & 7) && k.vtMesh && mem.readPtr(sm) == mem.modbase + k.vtMesh) {
+            statics++;
+            if (boxed && lvl::volumeOf(bx) > most) {
+                most = lvl::volumeOf(bx);
+                std::copy(bx, bx + 6, big);
+                bigAgo = ago(c);
+            }
+            continue;
+        }
+        if (++others > 3) continue;
+        if (boxed)
+            snprintf(b, sizeof b, "%sclass +0x%lX, %.0f x %.0f x %.0f cm, on screen %s", otherList.empty() ? "" : "; ",
+                     (unsigned long)(vt - mem.modbase), bx[3] * 2.0, bx[4] * 2.0, bx[5] * 2.0, when(ago(c)).c_str());
+        else
+            snprintf(b, sizeof b, "%sclass +0x%lX, no box", otherList.empty() ? "" : "; ", (unsigned long)(vt - mem.modbase));
+        otherList += b;
+    }
+    snprintf(b, sizeof b, "; %d other meshes of its class in it, the freshest on screen %s", parts, when(partsAgo).c_str());
+    out += b;
+    if (statics && most >= 0.0) {
+        const double side = std::hypot(big[0] - root.X, big[1] - root.Y);
+        snprintf(b, sizeof b, "; %d static meshes, the largest %.0f x %.0f x %.0f cm, %.0f cm to the side of the root and "
+                 "%+.0f cm above it, on screen %s", statics, big[3] * 2.0, big[4] * 2.0, big[5] * 2.0, side,
+                 big[2] - root.Z, when(bigAgo).c_str());
+        out += b;
+    } else {
+        snprintf(b, sizeof b, "; %d static meshes", statics);
+        out += b;
+    }
+    snprintf(b, sizeof b, "; %d of other classes%s%s", others, others ? ": " : "", otherList.c_str());
+    out += b;
+    return out;
+}
+
+// A log beside settings.cfg, a line at a time with the time of day in front.
+// A match played is then enough to see why something went as it did, with
+// nothing pasted. More than one thread may write to one.
+struct LogFile {
+    explicit LogFile(const char* name) : name(name) {}
+    const char* name;
     FILE* f = nullptr;
     bool tried = false;
+    std::mutex m;
     void say(const char* fmt, ...) {
+        std::lock_guard<std::mutex> lk(m);
         if (!f && !tried) {
             tried = true;
             const std::string& sp = settingsPath();
             const size_t slash = sp.find_last_of('/');
             const std::string path = (slash == std::string::npos ? std::string() : sp.substr(0, slash + 1))
-                                   + "vis.log";
+                                   + name;
             struct stat st{};
             if (::stat(path.c_str(), &st) == 0 && st.st_size > 20 * 1024 * 1024)
                 std::rename(path.c_str(), (path + ".old").c_str());
@@ -1248,7 +1493,17 @@ struct VisLog {
         fflush(f);
     }
 };
-inline VisLog g_visLog;
+
+// What visibility saw: every player's stamps a second, and at once whatever
+// has gone wrong before: someone leaving the list, a verdict turning, a stamp
+// reading ahead of now, the game standing still, a mesh drawn for one frame,
+// and PAGE DOWN pressed over a verdict that looked wrong.
+inline LogFile g_visLog{ "vis.log" };
+
+// What rapid fire clicked: a line a hold of its button, with when each click
+// began against when the button was let go, and PAGE DOWN pressed after a shot
+// that should not have come.
+inline LogFile g_fireLog{ "rapid.log" };
 
 inline void readerThread(uintptr_t UWorld2f) {
     using namespace offsets;
@@ -1316,12 +1571,14 @@ inline void readerThread(uintptr_t UWorld2f) {
             }
             if (!worldStillValid(mem, localCtrl)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                g_localPawn.store(0, std::memory_order_relaxed);
                 continue;                       // nothing live to read yet
             }
         }
 
         // ── local character (changes on respawn)
         uintptr_t ackpawn = mem.readPtr(localCtrl + g_off.AController_Pawn);
+        g_localPawn.store(ackpawn, std::memory_order_relaxed);
 
         // ── camera snapshot
         {
@@ -1469,13 +1726,10 @@ inline void readerThread(uintptr_t UWorld2f) {
             s_hide = (int)hideSpectators;
         }
 
-        // The world's clock, read before any stamp is, so a stamp can come out
-        // newer than it but never older for having been read later. Your own
-        // mesh first; the last one read when you have none.
+        // The component the world's clock is found through: your own mesh, or
+        // the last one read when you have none.
         const uintptr_t clockComp = localPawn && g_off.APawn_Mesh
                                   ? mem.readPtr(localPawn + g_off.APawn_Mesh) : 0;
-        const WorldClock worldClock = readWorldClock(mem, clockComp ? clockComp
-                                                                    : g_clockMesh);
 
         // The bodies posed this pass go into storage the overlay is not reading.
         body::beginFrame();
@@ -1505,6 +1759,7 @@ inline void readerThread(uintptr_t UWorld2f) {
 
             EntityData& ent = tempEnts[count];
             ent.id     = ps;
+            ent.pawn   = pawn;
             ent.isSelf = (pawn == ackpawn);
             ent.isSpectator = spectator;
 
@@ -1631,8 +1886,9 @@ inline void readerThread(uintptr_t UWorld2f) {
                 ent.name = it->second.name;
             }
 
-            // Bones
+            // Bones, and what is drawn when the mesh itself is not
             readBones(mem, pawn, ent);
+            readDrawn(mem, pawn, ent);
 
             ent.valid = true;
             count++;
@@ -1700,65 +1956,11 @@ inline void readerThread(uintptr_t UWorld2f) {
             const double wall = std::chrono::duration<double>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
 
-            static vis::FieldPick pick;
-            static vis::Clock clock;
-            static vis::Liveness liveness;
-            static std::map<uintptr_t, vis::Verdict> s_seen;
-
-            // Which of the stamps is the one for being drawn on screen, rather
-            // than drawn into a shadow map or a reflection as well.
-            for (int k = 0; k < count; k++) pick.observe(tempEnts[k].renderStamps);
-            const int idx = pick.index();
-            static int s_idx = -1;
-            if (idx != s_idx) {
-                if (s_idx >= 0)
-                    g_visLog.say("reading the stamp at %+d from now on (was %+d)", vis::kOffsets[idx],
-                                 vis::kOffsets[s_idx]);
-                s_idx = idx;
-            }
-
-            // The clock is anchored on the newest stamp being written at the
-            // moment, your own mesh's included whenever the game draws it, and
-            // carried on by the wall clock while every enemy is behind a wall.
-            float newest = 0.f;
-            liveness.begin(wall);
-            const int droppedBefore = liveness.dropped();
-            for (int k = 0; k < count; k++) {
-                const vis::Sample& s = tempEnts[k].renderStamps;
-                const float st = std::max(s.v[2], s.v[idx]);
-                newest = std::max(newest, st);
-                liveness.advance(tempEnts[k].id ? tempEnts[k].id : (uintptr_t)(k + 1), st);
-            }
-            const float live = liveness.newest();
-            if (liveness.dropped() != droppedBefore)
-                g_visLog.say("a stamp being written ran ahead of the rest by more than frames can; "
-                             "left out of the clock, and its player not believed for ten seconds");
-            const bool hadClock = clock.have();
-            const double before = clock.at(wall);
-            clock.feed(live, wall);
-            clock.feedEngine(worldClock.world, worldClock.now, worldClock.frame, live);
-            if (clock.distrustedNews()) {
-                printf("[vis] the world's clock reads %.2f while the stamps keep "
-                       "reading %.2f; taking the frame time from the stamps until the "
-                       "next world\n", worldClock.now, live);
-                fflush(stdout);
-            }
-
-            // Without a single usable stamp there is nothing to judge by, and
-            // hiding everyone would be worse than showing them.
-            const bool usable = clock.have();
-            const double nowSec = clock.now();
-            if (hadClock && live > 0.f && before - nowSec > 0.05)
-                g_visLog.say("the clock had run %.0f ms ahead of the stamps being drawn; put back",
-                             (before - nowSec) * 1000.0);
-
-            // Two of the game's frames is the least slack there can be: one for
-            // the render thread stamping after the clock moved on, one for this
-            // reader sampling between frames. The setting can ask for more, and
-            // asking for less only ever hid people who were on screen.
-            const float frame = clock.frameNow();
-            const double tol = std::max((double)g_visTolerance,
-                                        frame > 0.f ? 2.0 * frame + 0.004 : 0.0);
+            // The world's clock, read after every stamp has been, so that no
+            // stamp the game wrote can read past it: it is the time they are
+            // all written from.
+            const WorldClock worldClock = readWorldClock(mem, clockComp ? clockComp
+                                                                        : g_clockMesh);
 
             // A player outside your view cannot be on your screen, so a fresh
             // stamp on one was drawn for something else: a shadow, or a view
@@ -1770,51 +1972,278 @@ inline void readerThread(uintptr_t UWorld2f) {
             const vis::View view(buildVPMatrix(g_camView, 0, 0),
                                  (double)g_camView.FOV * g_fovScale,
                                  (vw > 0 && vh > 0) ? (double)vw / vh : 16.0 / 9.0);
-            auto inView = [&](const EntityData& e) {
-                return view.holds(e.origin,
-                                  (e.capsuleHalf > 20.f ? (double)e.capsuleHalf : 90.0) + 40.0);
-            };
+
+            static vis::Judge judge;
+            static vis::Seen seen[kMaxEntities];
+            static vis::Told told[kMaxEntities];
+            double feetUp[kMaxEntities] = {};        // their feet above your eye, cm
+            bool viewIn[kMaxEntities] = {};          // inside the view, whatever is in the way
+            for (int k = 0; k < count; k++) {
+                const EntityData& e = tempEnts[k];
+                const double half = e.capsuleHalf > 20.f ? (double)e.capsuleHalf : 90.0;
+                seen[k].key = e.id ? e.id : (uintptr_t)(k + 1);
+                seen[k].stamps = e.renderStamps;
+                seen[k].self = e.isSelf;
+                seen[k].inView = viewIn[k] = e.isSelf || view.holds(e.origin, half + 40.0);
+                feetUp[k] = e.origin.Z - half - g_camView.Location.Z;
+            }
+            // A player whose own mesh is not drawn, said each time what draws
+            // them changes: other meshes of its class, as some skins do, or a
+            // prop, with how far it stands from the character's own root,
+            // which the aim and the box still go by.
+            {
+                static std::map<uintptr_t, int> s_drawnBy;
+                for (int k = 0; k < count; k++) {
+                    const EntityData& e = tempEnts[k];
+                    if (e.isSpectator) continue;
+                    const int now = e.prop ? 2 : e.drawnParts ? 1 : 0;
+                    int& was = s_drawnBy[seen[k].key];
+                    if (now == was) continue;
+                    was = now;
+                    const std::string who = e.isSelf ? std::string("you")
+                                          : e.name.empty() ? std::string("?") : e.name.substr(0, 20);
+                    if (now == 2) {
+                        char body[160];
+                        if (e.propOwnMesh)
+                            snprintf(body, sizeof body, "nothing of your body or of your own view was on screen");
+                        else
+                            snprintf(body, sizeof body, "its own mesh went out of the renderer %.0f ms before, with %d "
+                                     "other meshes of its class in it and off the screen", e.propOutFor * 1000.0, e.propParts);
+                        g_visLog.say("%s is drawn as a prop, a mesh of their own %.0f x %.0f x %.0f cm, its middle %.0f cm "
+                                     "to the side of the character's root and %+.0f cm above it; %s",
+                                     who.c_str(), e.propHalf.X * 2.0, e.propHalf.Y * 2.0, e.propHalf.Z * 2.0,
+                                     std::hypot(e.propAt.X - e.origin.X, e.propAt.Y - e.origin.Y),
+                                     e.propAt.Z - e.origin.Z, body);
+                    }
+                    else if (now == 1)
+                        g_visLog.say("%s's own mesh is not drawn; %d other meshes of its class draw the body, and "
+                                     "stamp it", who.c_str(), e.drawnParts);
+                    else
+                        g_visLog.say("%s is drawn by their own mesh again", who.c_str());
+                }
+                if (s_drawnBy.size() > 256) s_drawnBy.clear();
+            }
+
+            judge.pass(wall, worldClock.world, worldClock.now, worldClock.frame,
+                       g_visTolerance, seen, told, count);
+            for (const std::string& line : judge.news()) g_visLog.say("%s", line.c_str());
+
+            const bool usable = judge.usable();
+            const double nowSec = judge.now();
+            const double tol = judge.slack();
+            const float frame = judge.frame();
+            const int idx = judge.index();
+            g_onScreenField = idx;
+            g_stampNow = usable ? nowSec : 0.0;
 
             auto nameOf = [&](const EntityData& e) {
                 return e.name.empty() ? std::string("?") : e.name.substr(0, 20);
             };
-            int shown = 0, hidden = 0, outOfView = 0;
+            float newest = 0.f;
             bool fresh[kMaxEntities] = {}, inViewOf[kMaxEntities] = {};
             static std::map<uintptr_t, double> s_aheadSaid;
             for (int k = 0; k < count; k++) {
                 EntityData& e = tempEnts[k];
-                const float stamp = e.renderStamps.v[idx];
+                const vis::Told& t = told[k];
+                const float stamp = t.stamp;
+                newest = std::max(newest, std::max(e.renderStamps.v[2], stamp));
                 e.lastRenderTime = stamp;
-                const uintptr_t key = e.id ? e.id : (uintptr_t)(k + 1);
-                // A player whose stamp was caught running ahead of the rest is
-                // not being drawn by the game, whatever that stamp says.
-                fresh[k] = stamp > 0.f && (nowSec - stamp) <= tol && liveness.trusted(key);
-                inViewOf[k] = e.isSelf || inView(e);
-                bool raw = !usable || fresh[k];
-                if (usable && raw && !inViewOf[k]) { raw = false; outOfView++; }
-                vis::Verdict& v = s_seen[key];
-                const bool was = v.state();
-                e.visible = v.update(raw);
-                if (e.visible) shown++; else hidden++;
-                if (!e.isSelf && e.visible != was)
-                    g_visLog.say("%s: %s, %.1f m, stamp %.0f ms old, %s", nameOf(e).c_str(),
-                                 e.visible ? "visible" : "hidden", e.distance,
+                e.visible = t.visible;
+                fresh[k] = t.current;
+                inViewOf[k] = viewIn[k];
+                if (!e.isSelf && t.visible != t.was)
+                    g_visLog.say("%s: %s, %.1f m, stamp %.0f ms old, %s, feet %+.1f m from your eye",
+                                 nameOf(e).c_str(), e.visible ? "visible" : "hidden", e.distance,
                                  stamp > 0.f ? (nowSec - stamp) * 1000.0 : -1.0,
-                                 inViewOf[k] ? "in view" : "out of view");
-                // A stamp past now cannot be one the game wrote; said once in a
-                // while for each, since it is what put everyone in the past.
-                if (usable && stamp > nowSec + 0.05) {
-                    double& said = s_aheadSaid[key];
+                                 inViewOf[k] ? "in view" : "out of view",
+                                 feetUp[k] / 100.0);
+                // The game's own doing, and common: counted in the log so it
+                // can be told how often a turn of the head would have flashed
+                // someone behind a wall as seen.
+                if (!e.isSelf && t.oneFrame)
+                    g_visLog.say("%s: drawn for one frame and no more, %.1f m, %s; not shown",
+                                 nameOf(e).c_str(), e.distance, inViewOf[k] ? "in view" : "out of view");
+                // A stamp past the world's own time, or well past now, cannot
+                // be one the game wrote; said once in a while for each.
+                if (usable && (t.past || stamp > nowSec + 0.05)) {
+                    double& said = s_aheadSaid[seen[k].key];
                     if (wall - said > 2.0) {
                         said = wall;
-                        g_visLog.say("%s: a stamp %.0f ms ahead of now (%.3f against %.3f), health %.0f%s",
-                                     nameOf(e).c_str(), (stamp - nowSec) * 1000.0, stamp, nowSec, e.health,
+                        g_visLog.say("%s: a stamp %.0f ms ahead of now (%.3f against %.3f)%s, health %.0f%s",
+                                     nameOf(e).c_str(), (stamp - nowSec) * 1000.0, stamp, nowSec,
+                                     t.past ? ", past the world's clock" : "", e.health,
                                      e.isSpectator ? ", spectating" : "");
                     }
                 }
             }
-            if (s_seen.size() > 256) s_seen.clear();
             if (s_aheadSaid.size() > 256) s_aheadSaid.clear();
+            // PhysX raycast through the game's own collision shapes, when its
+            // keys are in the cfg: overrides the stamp verdict on the frames
+            // the cached ray has a result. The stamp stays in place as the
+            // first-pass answer, so a cfg without the PhysX keys still sees.
+            // Reach the world for PhysX without the clock: our own pawn's
+            // root component carries UActorComponent::WorldPrivate, which
+            // must point at an object whose vtable is VT_UWorld. If any
+            // PhysX key an update moves is zero, PhysX stays off and the
+            // stamp judge decides.
+            uintptr_t physxWorld = 0;
+            if (g_visPhysX && g_off.AActor_RootComponent &&
+                g_off.UActorComponent_World && g_off.VT_UWorld &&
+                g_off.UWorld_PhysicsScene && g_off.PhysicsScene_Query &&
+                g_off.QueryObj_Pruner0 && g_off.QueryObj_Pruner1) {
+                for (int k = 0; k < count; k++) {
+                    const EntityData& e = tempEnts[k];
+                    if (!e.isSelf) continue;
+                    const uintptr_t ourPawn = (uintptr_t)e.pawn;
+                    if (!ourPawn || (ourPawn & 7)) break;
+                    const uintptr_t ourRoot = mem.readPtr(ourPawn + g_off.AActor_RootComponent);
+                    if (!ourRoot || (ourRoot & 7)) break;
+                    const uintptr_t w = mem.readPtr(ourRoot + g_off.UActorComponent_World);
+                    if (!w || (w & 7)) break;
+                    const uintptr_t vt = mem.readPtr(w);
+                    if (vt != mem.modbase + g_off.VT_UWorld) break;
+                    physxWorld = w;
+                    break;
+                }
+            }
+            if (physxWorld) {
+                FVector camLoc = g_camView.Location;
+                if (!camLoc.isZero()) {
+                    int physxHits = 0;
+                    for (int k = 0; k < count; k++) {
+                        EntityData& e = tempEnts[k];
+                        if (e.isSelf || e.isSpectator) continue;
+                        const double half = e.capsuleHalf > 20.f ? (double)e.capsuleHalf : 90.0;
+                        FVector headPt = (!e.boneHead.isZero()) ? e.boneHead
+                                       : FVector(e.origin.X, e.origin.Y, e.origin.Z + half * 0.85);
+                        FVector chestPt = (!e.boneChest.isZero()) ? e.boneChest
+                                        : FVector(e.origin.X, e.origin.Y, e.origin.Z + half * 0.35);
+                        bool hasRes = false;
+                        const bool pv = physx_los::g_raycaster.isVisible(
+                            mem, physxWorld, (uintptr_t)e.pawn, camLoc, headPt, chestPt, hasRes);
+                        if (hasRes) { e.visible = pv; physxHits++; }
+                    }
+                    g_visPhysXHits = physxHits;
+                }
+            }
+            const int shown = judge.shown(), hidden = judge.hidden(), outOfView = judge.outOfView();
+
+            // A player in view and near who has read hidden for a while, said
+            // now and then with what of theirs is in the renderer and when it
+            // was last drawn on screen. A body the game hides with no wall in
+            // the way, as a prop's is, shows here as something of theirs drawn
+            // on screen while the body is not.
+            if (usable) {
+                static std::map<uintptr_t, double> s_hiddenSince, s_ownedSaid;
+                for (int k = 0; k < count; k++) {
+                    const EntityData& e = tempEnts[k];
+                    const uintptr_t key = seen[k].key;
+                    if (e.visible || e.isSpectator || e.health <= 0.0 || !inViewOf[k] || e.distance > 40.f) {
+                        s_hiddenSince.erase(key);
+                        continue;
+                    }
+                    const double since = s_hiddenSince.emplace(key, wall).first->second;
+                    double& said = s_ownedSaid.emplace(key, -1e9).first->second;
+                    if (wall - since < 3.0 || wall - said < 30.0) continue;
+                    said = wall;
+                    g_visLog.say("%s has read hidden for %.0f s, in view %.1f m away%s; %s",
+                                 e.isSelf ? "you" : nameOf(e).c_str(), wall - since, e.distance,
+                                 e.prop ? ", drawn as a prop" : "",
+                                 drawnInventory(mem, e.pawn, e.origin, idx, nowSec).c_str());
+                }
+                if (s_hiddenSince.size() > 256) s_hiddenSince.clear();
+                if (s_ownedSaid.size() > 256) s_ownedSaid.clear();
+            }
+
+            // How big the box is that the game culls a body by, said once for
+            // each size met. A player is drawn, and so reads visible, whenever
+            // any of that box shows, which is sooner than the body does.
+            {
+                static std::map<std::pair<int, int>, int> s_boxes;
+                for (int k = 0; k < count; k++) {
+                    const EntityData& e = tempEnts[k];
+                    const float scale = e.renderStamps.v[0], slackCm = e.renderStamps.v[4];
+                    if (e.isSelf || !(scale >= 0.5f && scale <= 20.f) || !(slackCm >= 0.f && slackCm < 1e4f))
+                        continue;
+                    const std::pair<int, int> key{ (int)std::lround(scale * 100.f), (int)std::lround(slackCm) };
+                    if (s_boxes.size() < 32 && s_boxes.emplace(key, 1).second)
+                        g_visLog.say("the fields beside the stamp, where the engine keeps the scale of the "
+                                     "box a mesh is culled by and its slack, read %.2f and %.0f on %s",
+                                     scale, slackCm, nameOf(e).c_str());
+                }
+            }
+
+            // With the keys for it in offsets.cfg: the box the game culls each
+            // body by, against the body, and what is attached to a player with
+            // a box of its own. A player is drawn whenever any of the big box
+            // shows; whether the smaller ones can tell a body from the air
+            // round it is what this is for finding out, so it is only said,
+            // now and then for each player in view, and nothing is judged by it.
+            if (g_off.USceneComponent_Bounds || g_off.USceneComponent_AttachChildren) {
+                struct Box { double ox, oy, oz, ex, ey, ez, r; };
+                auto boxAt = [&](uintptr_t comp, Box& b) {
+                    if (!g_off.USceneComponent_Bounds) return false;
+                    if (!mem.read_raw(comp + g_off.USceneComponent_Bounds, &b, sizeof b)) return false;
+                    for (double v : { b.ox, b.oy, b.oz, b.ex, b.ey, b.ez, b.r })
+                        if (!std::isfinite(v)) return false;
+                    return b.ex > 0.5 && b.ey > 0.5 && b.ez > 0.5 && b.ex < 5000.0 && b.ey < 5000.0
+                        && b.ez < 5000.0 && b.r > 0.5 && b.r < 9000.0;
+                };
+                static std::map<uintptr_t, double> s_at;
+                static int s_left = 400;
+                for (int k = 0; k < count && s_left > 0; k++) {
+                    const EntityData& e = tempEnts[k];
+                    if (e.isSelf || e.isSpectator || !e.mesh || !inViewOf[k] || e.distance > 80.f) continue;
+                    double& at = s_at[seen[k].key];
+                    if (wall - at < 30.0) continue;
+                    at = wall; s_left--;
+                    const double half = e.capsuleHalf > 20.f ? (double)e.capsuleHalf : 90.0;
+                    Box b{};
+                    if (boxAt(e.mesh, b))
+                        g_visLog.say("%s, %.1f m, %s: culled by a box reaching %.0f x %.0f x %.0f cm from its "
+                                     "middle, %.0f cm below the feet and %.0f cm above the head, %.0f cm past the "
+                                     "capsule to the sides; its sphere %.0f cm",
+                                     nameOf(e).c_str(), e.distance, e.visible ? "seen" : "hidden", b.ex, b.ey, b.ez,
+                                     (e.origin.Z - half) - (b.oz - b.ez), (b.oz + b.ez) - (e.origin.Z + half),
+                                     std::min(b.ex, b.ey) - (double)e.capsuleRadius, b.r);
+                    if (!g_off.USceneComponent_AttachChildren) continue;
+                    struct { uint64_t data; int32_t num, max; } arr{};
+                    if (!mem.read_raw(e.mesh + g_off.USceneComponent_AttachChildren, &arr, sizeof arr)) continue;
+                    if (!arr.data || (arr.data & 7) || arr.num < 1 || arr.num > 64 || arr.max < arr.num) continue;
+                    uint64_t kids[16] = {};
+                    const int n = std::min(arr.num, 16);
+                    if (!mem.read_raw((uintptr_t)arr.data, kids, sizeof(uint64_t) * (size_t)n)) continue;
+                    for (int i = 0; i < n; i++) {
+                        const uintptr_t c = (uintptr_t)kids[i];
+                        if (!c || (c & 7) || !mem.vtableInModule(mem.readPtr(c))) continue;
+                        float raw[vis::kNeighbours] = {0, 0, 0, 0, 0};
+                        mem.read_raw(c + g_off.Mesh_LastRenderTime + vis::kOffsets[0], raw, sizeof raw);
+                        const float all = raw[2], on = raw[idx];
+                        auto when = [&](float v, char* out, size_t cap) {
+                            if (!std::isfinite(v) || v > nowSec + 1.0 || v < -2000.f) snprintf(out, cap, "not a time");
+                            else if (v <= 0.f) snprintf(out, cap, "never");
+                            else snprintf(out, cap, "%.0f ms ago", (nowSec - v) * 1000.0);
+                        };
+                        char allTxt[32], onTxt[32], boxTxt[112] = "no box read", proxyTxt[24] = "";
+                        when(all, allTxt, sizeof allTxt);
+                        when(on, onTxt, sizeof onTxt);
+                        Box cb{};
+                        if (boxAt(c, cb))
+                            snprintf(boxTxt, sizeof boxTxt, "box %.0f x %.0f x %.0f cm, its middle %.0f cm off the "
+                                     "body's and %+.0f cm up", cb.ex, cb.ey, cb.ez,
+                                     std::hypot(cb.ox - e.origin.X, cb.oy - e.origin.Y), cb.oz - e.origin.Z);
+                        if (g_off.Primitive_SceneProxy)
+                            snprintf(proxyTxt, sizeof proxyTxt, ", %s",
+                                     mem.readPtr(c + g_off.Primitive_SceneProxy) ? "in the scene" : "not in the scene");
+                        int32_t more = 0;
+                        mem.read_raw(c + g_off.USceneComponent_AttachChildren + 8, &more, sizeof more);
+                        g_visLog.say("    attached %d of %d: %s%s; drawn %s, on screen %s; %d attached to it",
+                                     i + 1, arr.num, boxTxt, proxyTxt, allTxt, onTxt,
+                                     (more >= 0 && more <= 64) ? more : -1);
+                    }
+                }
+                if (s_at.size() > 256) s_at.clear();
+            }
 
             // Who came and went, which is when things have gone wrong before.
             {
@@ -1859,24 +2288,28 @@ inline void readerThread(uintptr_t UWorld2f) {
                 markSeen = mark;
                 if (marked || wall >= nextSnap) {
                     nextSnap = wall + 1.0;
-                    const double ahead = clock.worldAhead();
-                    char aheadTxt[48] = "not read";
-                    if (ahead > -0.5) snprintf(aheadTxt, sizeof aheadTxt, "%.0f ms ahead", ahead * 1000.0);
+                    const double ahead = judge.worldAhead();
+                    char aheadTxt[64] = "not read";
+                    if (ahead > -0.5)
+                        snprintf(aheadTxt, sizeof aheadTxt, "%.0f ms ahead%s", ahead * 1000.0,
+                                 judge.worldClock() ? ", counting the frames" : "");
                     g_visLog.say("%snow %.3f, a stamp last seen being written %.0f ms ago; frame %.1f ms, "
                                  "slack %.0f ms (setting %.0f); stamp at %+d%s; world clock %s; "
-                                 "shown %d, hidden %d, out of view %d",
-                                 marked ? "MARK (PAGE DOWN): " : "", nowSec, clock.sinceLive() * 1000.0,
+                                 "shown %d, hidden %d, out of view %d, of them %d overridden by PhysX",
+                                 marked ? "MARK (PAGE DOWN): " : "", nowSec, judge.sinceLive() * 1000.0,
                                  frame * 1000.f, tol * 1000.0, g_visTolerance * 1000.f, vis::kOffsets[idx],
-                                 pick.decided() ? "" : " (still watching)", aheadTxt, shown, hidden, outOfView);
+                                 judge.decided() ? "" : " (still watching)", aheadTxt, shown, hidden, outOfView,
+                                 g_visPhysXHits);
                     for (int k = 0; k < count; k++) {
                         const EntityData& e = tempEnts[k];
                         const vis::Sample& s = e.renderStamps;
                         const float st = s.v[idx];
-                        g_visLog.say("  %-20s %5.1f m  %-11s stamps %.3f %.3f  %6.0f ms old  hp %.0f%s%s -> %s",
-                                     nameOf(e).c_str(), e.distance, inViewOf[k] ? "in view" : "out of view",
+                        g_visLog.say("  %-20s %5.1f m  %-11s stamps %.3f %.3f  %6.0f ms old  hp %.0f%s%s -> %s  feet %+.1f m",
+                                     nameOf(e).c_str(), e.distance,
+                                     inViewOf[k] ? "in view" : "out of view",
                                      s.v[2], s.v[3], st > 0.f ? (nowSec - st) * 1000.0 : -1.0, e.health,
                                      e.isSpectator ? " spectating" : "", e.isSelf ? " (you)" : "",
-                                     e.visible ? "VISIBLE" : "hidden");
+                                     e.visible ? "VISIBLE" : "hidden", feetUp[k] / 100.0);
                     }
                 }
             }
@@ -1888,26 +2321,26 @@ inline void readerThread(uintptr_t UWorld2f) {
             g_visMaxSeen = newest;
             g_visMaxWall = wall;
             g_visFieldOff  = vis::kOffsets[idx];
-            g_visFieldSure = pick.decided();
+            g_visFieldSure = judge.decided();
             g_visFrameMs   = frame * 1000.f;
             g_visTolMs     = (float)(tol * 1000.0);
-            g_visWorldClock = clock.engine();
+            g_visWorldClock = judge.worldClock();
 
             // What the fields are doing, for the one session it takes to be
             // sure the right one is being read.
             static const bool probe = getenv("VIS_PROBE") != nullptr;
             static int probeN = 0;
             if (probe && (probeN++ % 120) == 0) {
-                const double ahead = clock.worldAhead();
+                const double ahead = judge.worldAhead();
                 char aheadTxt[64] = "the world's clock not read";
                 if (ahead > -0.5)
                     snprintf(aheadTxt, sizeof aheadTxt, "the world's clock %.0f ms ahead of it",
                              ahead * 1000.0);
-                printf("[vis] now %.3f by the newest stamp (%s)  field %+d%s  frame %.1f ms "
-                       "from %s  tol %.0f ms (setting %.0f)  drawn while out of view %d\n", nowSec,
-                       aheadTxt, vis::kOffsets[idx], pick.decided() ? " (decided)" : " (watching)",
-                       frame * 1000.f, clock.engine() ? "the world" : "the stamps", tol * 1000.0,
-                       g_visTolerance * 1000.f, outOfView);
+                printf("[vis] now %.3f by the newest frame drawn (%s)  field %+d%s  frame %.1f ms  "
+                       "frames counted by %s  slack %.0f ms (setting %.0f)  drawn while out of view %d\n",
+                       nowSec, aheadTxt, vis::kOffsets[idx], judge.decided() ? " (decided)" : " (watching)",
+                       frame * 1000.f, judge.worldClock() ? "the world's clock" : "the wall clock",
+                       tol * 1000.0, g_visTolerance * 1000.f, outOfView);
                 for (int k = 0; k < count && k < 6; k++) {
                     const vis::Sample& s = tempEnts[k].renderStamps;
                     const float st = s.v[idx];

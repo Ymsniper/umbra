@@ -30,12 +30,32 @@ public:
     // pointer; uinput path clicks the virtual device (which declared BTN_LEFT).
     void press(bool down);
 
-private:
-    bool fail(const char* what);
-    void emit(unsigned short type, unsigned short code, int value);
+    // The hand's own left button, for rapid fire worked by it. While `arm`
+    // keeps being asked, the kernel module keeps that button's presses from
+    // the system, and the answer is whether one is held: 1 or 0, or -1 when
+    // the module cannot do it. It gives the button back by itself a moment
+    // after the asking stops, and at once when asked with `arm` false.
+    int hold(bool arm);
 
+    // Why hold() cannot work, if it cannot.
+    enum Hold { kHoldOk = 0, kHoldNoModule = 1, kHoldOldModule = 2 };
+    Hold canHold() const {
+        return kmodFd_ < 0 ? kHoldNoModule : holdOk_ ? kHoldOk : kHoldOldModule;
+    }
+
+    // A second pointer of the tool's own, clicked in place of the real one
+    // while the hand's button is kept: a click cannot go through the mouse
+    // whose button is physically down. Made only when asked for, because
+    // unlike the kernel path it is a device anyone can list.
+    bool openPuppet();
+    bool puppetReady() const { return puppet_ >= 0; }
+    void pressPuppet(bool down);
+
+private:
     int    fd_     = -1;   // uinput fd (fallback path)
     int    kmodFd_ = -1;   // /dev/suite_kmod fd (kernel-injection path)
+    int    puppet_ = -1;   // uinput fd of the second pointer
+    bool   holdOk_ = false;
     double accX_ = 0.0, accY_ = 0.0;
 };
 

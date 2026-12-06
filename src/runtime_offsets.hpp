@@ -47,6 +47,7 @@ struct RuntimeOffsets {
     uintptr_t AActor_RootComponent        = 0x0;
     uintptr_t USceneComponent_RelLocation = 0x0;   // FVector, 3 doubles
     uintptr_t AGameStateBase_PlayerArray  = 0x0;
+    uintptr_t AGameStateBase_Squads       = 0x0;   // TArray<ASquadGroup*>, so colour reads come off the game state
     uintptr_t AGameStateBase_WorldTime    = 0x0;   // ReplicatedWorldTimeSecondsDouble
     uintptr_t APlayerState_PawnPrivate    = 0x0;
     uintptr_t APlayerState_Spectator      = 0x0;   // bitfield byte, bit 1
@@ -62,6 +63,20 @@ struct RuntimeOffsets {
     uintptr_t APlayerController_CameraManager = 0x0;
     // AEmbarkPlayerStateBase::Squad, the AEmbarkSquad actor squadmates share.
     uintptr_t APlayerState_Squad          = 0x0;
+    // What a character carries, so that rapid fire can tell the main weapon in
+    // the hand from a gadget: ADiscoveryCharacter::InventoryComponent, and
+    // where that component keeps its items.
+    uintptr_t ADiscoveryCharacter_Inventory = 0x0;
+    uintptr_t Inventory_Items             = 0x0;
+    // On the inventory: the slot equipped and the slot being switched to, each
+    // in the low half of an 8-byte word whose high half numbers the requests;
+    // whether a switch is under way (0 none, 2 the old item going away, 1 the
+    // new one coming out); and the main weapon's slot, a value and not an
+    // offset, plus one so that slot 0 is not read as unset.
+    uintptr_t Inventory_EquippedSlot      = 0x0;
+    uintptr_t Inventory_TargetSlot        = 0x0;
+    uintptr_t Inventory_EquipState        = 0x0;
+    uintptr_t Inventory_MainSlotPlusOne   = 0x0;
 
     // ---- vtable RVAs (module base + RVA == IDA address) --------------------
     uintptr_t VT_UWorld                   = 0x0;
@@ -90,10 +105,17 @@ struct RuntimeOffsets {
     uintptr_t Mesh_ComponentToWorld       = 0x0;   // FTransform
     uintptr_t Mesh_LastRenderTime         = 0x0;
     uintptr_t SceneComp_ComponentVelocity = 0x0;
-    // ACharacter::CharacterMovement. Not consumed yet -- recorded because it is
-    // structurally confirmed (Mesh / CharacterMovement / Capsule are adjacent in
-    // UE's ACharacter) and it carries MovementMode for ballistic prediction.
+    // ACharacter::CharacterMovement, structurally confirmed (Mesh /
+    // CharacterMovement / Capsule are adjacent in UE's ACharacter). It keeps
+    // the floor our character stands on, which the visibility log names, and
+    // MovementMode for ballistic prediction.
     uintptr_t ACharacter_CharacterMovement = 0x0;
+    // In it, the current floor: the hit's Location, the floor's flags (the low
+    // bit says the hit blocked), and the hit's Component as a weak pointer,
+    // object index then serial, kept this far past the hit's Location.
+    uintptr_t CharacterMovement_FloorHitLocation = 0x0;
+    uintptr_t CharacterMovement_FloorFlags       = 0x0;
+    uintptr_t FloorHit_Component                 = 0x0;
 
     // ---- collision capsule (verified live) --------------------------------
     //  The game's own per-class height; RootComponent IS the capsule on
@@ -102,9 +124,9 @@ struct RuntimeOffsets {
     uintptr_t Capsule_HalfHeight          = 0x0;   // float
 
     // ---- health -----------------------------------------------------------
-    //  Two adjacent floats, holding the class totals 150, 250 and 350 for
-    //  Light, Medium and Heavy. Which one is current is not assumed: the
-    //  smaller is current and the larger is max, on every player and frame.
+    //  Two adjacent floats, holding a class total for Light, Medium and Heavy
+    //  (kClassMaxHealth in global.hpp). Which one is current is not assumed:
+    //  the smaller is current and the larger is max, on every player and frame.
     uintptr_t ADiscoveryCharacter_Health  = 0x0;   // UHealthComponent*
     uintptr_t HealthComp_MaxDouble        = 0x0;   // HealthMax, reflected
     uintptr_t HealthComp_ScanLo           = 0x0;   // trailing pad: health lives here
@@ -134,16 +156,40 @@ struct RuntimeOffsets {
     uintptr_t LocalPlayer_ViewStates      = 0x0;
     uintptr_t ViewState_Occlusion         = 0x0;
     uintptr_t Primitive_ComponentId       = 0x0;
+    // The box a mesh is culled by, the things attached to it, and whether a
+    // thing is in the scene at all. None is needed; with them the log says how
+    // big the box is against the body and what else on a player has a box of
+    // its own.
+    uintptr_t USceneComponent_Bounds      = 0x0;   // FBoxSphereBounds
+    uintptr_t USceneComponent_AttachChildren = 0x0;   // TArray of scene components
+    uintptr_t Primitive_SceneProxy        = 0x0;
+    // Whether the game outlines a mesh, which it then draws through walls: on
+    // the component, and the copy the renderer reads on its proxy.
+    uintptr_t Primitive_RenderCustomDepth    = 0x0;
+    uintptr_t Primitive_RenderCustomDepthBit = 0x0;
+    uintptr_t Primitive_CustomDepthStencilValue = 0x0;
+    uintptr_t Proxy_RenderCustomDepth        = 0x0;
+    uintptr_t Proxy_RenderCustomDepthBit     = 0x0;
+    uintptr_t Proxy_CustomDepthStencilValue  = 0x0;
 
-    // ---- the world's collision bodies, for a line of sight -----------------
+    // ---- what a character is drawn as, for the stamp judge ----------------
+    // Read on every character so the judge can tell a mesh out of the
+    // renderer from one just hidden and a prop pickup from the body. See
+    // src/drawn.hpp.
+    uintptr_t UStaticMeshComponent_StaticMesh = 0x0;
+    uintptr_t VT_StaticMesh               = 0x0;   // what a component's mesh slot holds
+    uintptr_t AActor_OwnedComponents      = 0x0;   // TSet of component pointers
+
+    // ---- PhysX query scene, for the line of sight -------------------------
+    // The scene is at UWorld+X, the query object at Scene+0xC8, and the
+    // three pruners (static, dynamic, mid-rebuild) at QueryObj+X each. The
+    // three pruner slots move at every patch, the +0xC8 and the shape/actor
+    // member offsets have held and live as constants in src/physx_los.hpp.
     uintptr_t UWorld_PhysicsScene         = 0x0;
-    uintptr_t ChaosScene_SceneSolver      = 0x0;
-    // The solver's own step to its particles cannot be split from the
-    // particles' step to the static ones, because the first is inline: only
-    // their sum is a thing memory can show, so the sum is what is written.
-    uintptr_t Solver_StaticParticles      = 0x0;
-    uintptr_t Particles_WorldBounds       = 0x0;
-    uintptr_t Particles_HasBounds         = 0x0;
+    uintptr_t PhysicsScene_Query          = 0x0;
+    uintptr_t QueryObj_Pruner0            = 0x0;
+    uintptr_t QueryObj_Pruner1            = 0x0;
+    uintptr_t QueryObj_Pruner2            = 0x0;
 };
 
 inline RuntimeOffsets g_off;
@@ -171,11 +217,23 @@ inline std::map<std::string, uintptr_t*> offsetFields(RuntimeOffsets& o) {
         {"LocalPlayer_ViewStates",       &o.LocalPlayer_ViewStates},
         {"ViewState_Occlusion",          &o.ViewState_Occlusion},
         {"Primitive_ComponentId",        &o.Primitive_ComponentId},
+        {"USceneComponent_Bounds",       &o.USceneComponent_Bounds},
+        {"USceneComponent_AttachChildren", &o.USceneComponent_AttachChildren},
+        {"Primitive_SceneProxy",         &o.Primitive_SceneProxy},
+        {"Primitive_RenderCustomDepth",  &o.Primitive_RenderCustomDepth},
+        {"Primitive_RenderCustomDepthBit", &o.Primitive_RenderCustomDepthBit},
+        {"Primitive_CustomDepthStencilValue", &o.Primitive_CustomDepthStencilValue},
+        {"Proxy_RenderCustomDepth",      &o.Proxy_RenderCustomDepth},
+        {"Proxy_RenderCustomDepthBit",   &o.Proxy_RenderCustomDepthBit},
+        {"Proxy_CustomDepthStencilValue", &o.Proxy_CustomDepthStencilValue},
+        {"UStaticMeshComponent_StaticMesh", &o.UStaticMeshComponent_StaticMesh},
+        {"VT_StaticMesh",                &o.VT_StaticMesh},
+        {"AActor_OwnedComponents",       &o.AActor_OwnedComponents},
         {"UWorld_PhysicsScene",          &o.UWorld_PhysicsScene},
-        {"ChaosScene_SceneSolver",       &o.ChaosScene_SceneSolver},
-        {"Solver_StaticParticles",       &o.Solver_StaticParticles},
-        {"Particles_WorldBounds",        &o.Particles_WorldBounds},
-        {"Particles_HasBounds",          &o.Particles_HasBounds},
+        {"PhysicsScene_Query",           &o.PhysicsScene_Query},
+        {"QueryObj_Pruner0",             &o.QueryObj_Pruner0},
+        {"QueryObj_Pruner1",             &o.QueryObj_Pruner1},
+        {"QueryObj_Pruner2",             &o.QueryObj_Pruner2},
         {"SkeletalMesh_RenderData",      &o.SkeletalMesh_RenderData},
         {"RenderData_LODRenderData",     &o.RenderData_LODRenderData},
         {"LOD_PositionBuffer",           &o.LOD_PositionBuffer},
@@ -195,6 +253,7 @@ inline std::map<std::string, uintptr_t*> offsetFields(RuntimeOffsets& o) {
         {"AActor_RootComponent",         &o.AActor_RootComponent},
         {"USceneComponent_RelLocation",  &o.USceneComponent_RelLocation},
         {"AGameStateBase_PlayerArray",   &o.AGameStateBase_PlayerArray},
+        {"AGameStateBase_Squads",        &o.AGameStateBase_Squads},
         {"AGameStateBase_WorldTime",     &o.AGameStateBase_WorldTime},
         {"APlayerState_PawnPrivate",     &o.APlayerState_PawnPrivate},
         {"APlayerState_Spectator",       &o.APlayerState_Spectator},
@@ -207,6 +266,12 @@ inline std::map<std::string, uintptr_t*> offsetFields(RuntimeOffsets& o) {
         {"POV_FovOffset",                &o.POV_FovOffset},
         {"APlayerController_CameraManager", &o.APlayerController_CameraManager},
         {"APlayerState_Squad",           &o.APlayerState_Squad},
+        {"ADiscoveryCharacter_Inventory", &o.ADiscoveryCharacter_Inventory},
+        {"Inventory_Items",              &o.Inventory_Items},
+        {"Inventory_EquippedSlot",       &o.Inventory_EquippedSlot},
+        {"Inventory_TargetSlot",         &o.Inventory_TargetSlot},
+        {"Inventory_EquipState",         &o.Inventory_EquipState},
+        {"Inventory_MainSlotPlusOne",    &o.Inventory_MainSlotPlusOne},
         {"VT_UWorld",                    &o.VT_UWorld},
         {"VT_ULevel",                    &o.VT_ULevel},
         {"VT_APlayerController",         &o.VT_APlayerController},
@@ -228,6 +293,9 @@ inline std::map<std::string, uintptr_t*> offsetFields(RuntimeOffsets& o) {
         {"Mesh_LastRenderTime",          &o.Mesh_LastRenderTime},
         {"SceneComp_ComponentVelocity",  &o.SceneComp_ComponentVelocity},
         {"ACharacter_CharacterMovement", &o.ACharacter_CharacterMovement},
+        {"CharacterMovement_FloorHitLocation", &o.CharacterMovement_FloorHitLocation},
+        {"CharacterMovement_FloorFlags", &o.CharacterMovement_FloorFlags},
+        {"FloorHit_Component",           &o.FloorHit_Component},
         {"ACharacter_CapsuleComponent",  &o.ACharacter_CapsuleComponent},
         {"Capsule_HalfHeight",           &o.Capsule_HalfHeight},
         {"ADiscoveryCharacter_Health",   &o.ADiscoveryCharacter_Health},
@@ -383,5 +451,11 @@ inline bool offsetsSane() {
     feature("the object array, so the heap is swept to find the player",
             {{"GObjects_Stride", g_off.GObjects_Stride},
              {"GObjects_ChunkShift", g_off.GObjects_ChunkShift}});
+    feature("the line of sight through the engine's PhysX query scene, so a "
+            "player the game draws behind a wall still counts as seen",
+            {{"UWorld_PhysicsScene", g_off.UWorld_PhysicsScene},
+             {"PhysicsScene_Query", g_off.PhysicsScene_Query},
+             {"QueryObj_Pruner0",    g_off.QueryObj_Pruner0},
+             {"QueryObj_Pruner1",    g_off.QueryObj_Pruner1}});
     return true;
 }

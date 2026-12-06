@@ -70,4 +70,58 @@ struct suite_move_req {
 struct suite_click_req { int down; };
 #define SUITE_CLICK         _IOW(SUITE_MAGIC, 4, struct suite_click_req)
 
+/* ── the hand's own left button ───────────────────────────────────────────
+ * For rapid fire worked by the left button itself. The hand holds the button
+ * down and the tool has to click it, and the two cannot share a device: the
+ * kernel passes on a button event only when it changes the device's state, so
+ * a click put through a mouse whose button is already down goes nowhere, and a
+ * click from a second device is dropped by the compositor for as long as the
+ * first device has the button down. So while asked to, the module keeps the
+ * hand's left presses and releases from the rest of the system and says
+ * instead whether the button is down, and the tool clicks from a pointer of
+ * its own.
+ *
+ * SUITE_HOLD with arm=1 asks for that for the next SUITE_HOLD_MS, to be asked
+ * again before it runs out; arm=0 ends it at once. Either way `down` comes back
+ * 1 while the hand holds a press that was kept, else 0. It ends by itself when
+ * the asking stops or the file is closed, so a tool that hangs or dies never
+ * leaves the button dead. A press already down when the asking starts was
+ * passed on as usual, and so is its release. An older module answers ENOTTY. */
+struct suite_hold_req {
+    int arm;    /* in:  1 keep the left button's presses, 0 stop             */
+    int down;   /* out: 1 while the hand holds a press that was kept         */
+};
+#define SUITE_HOLD          _IOWR(SUITE_MAGIC, 5, struct suite_hold_req)
+#define SUITE_HOLD_MS       300
+
+/* What is done with one left-button event from the hand. `armed` says whether
+ * the keeping is being asked for at this moment, `value` is 1 for a press and
+ * 0 for a release, and the answer is 1 to keep the event from the system. It
+ * has no kernel in it and lives here so that the very same lines can be run in
+ * a test. */
+struct suite_hold_state {
+    int finger;   /* the button as the hand has it                           */
+    int eaten;    /* its press was kept, so its release is to be kept too    */
+};
+
+static inline int suite_hold_step(struct suite_hold_state *s, int armed, int value)
+{
+    s->finger = value ? 1 : 0;
+    if (value) {
+        s->eaten = armed ? 1 : 0;
+        return s->eaten;
+    }
+    if (s->eaten) {
+        s->eaten = 0;
+        return 1;
+    }
+    return 0;
+}
+
+/* The tool's own uinput pointer. The module does not bind to it: it is what
+ * the tool clicks with while the hand's button is kept, and those clicks are
+ * not the hand's. */
+#define SUITE_PUPPET_VENDOR   0x1234
+#define SUITE_PUPPET_PRODUCT  0x5679
+
 #endif /* SUITE_KMOD_H */

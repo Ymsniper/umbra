@@ -3,6 +3,7 @@
 // The settings menu, which runs as its own process in its own ordinary window.
 // See shared.hpp for why it is not drawn by the overlay.
 #include "shared.hpp"
+#include "fire.hpp"
 #include "x11_overlay.hpp"
 
 #include <raylib.h>
@@ -64,6 +65,57 @@ static void applyTheme() {
     c[ImGuiCol_NavCursor]                 = kAccent;
 }
 
+// A slider with a box beside it to type the same number into, for when the
+// slider is too coarse or does not reach: the box takes the wider range.
+static void sliderTyped(const char* id, const char* label, int* v, int lo, int hi,
+                        int typedLo, int typedHi, const char* fmt) {
+    ImGui::PushID(id);
+    ImGui::SetNextItemWidth(220.f);
+    ImGui::SliderInt("##slider", v, lo, hi, fmt);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(90.f);
+    ImGui::InputInt("##typed", v, 0, 0);
+    *v = std::clamp(*v, typedLo, typedHi);
+    ImGui::SameLine();
+    ImGui::TextUnformatted(label);
+    ImGui::PopID();
+}
+
+static void sliderTyped(const char* id, const char* label, float* v, float lo, float hi,
+                        float typedLo, float typedHi, const char* fmt) {
+    ImGui::PushID(id);
+    ImGui::SetNextItemWidth(220.f);
+    ImGui::SliderFloat("##slider", v, lo, hi, fmt);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(90.f);
+    ImGui::InputFloat("##typed", v, 0.f, 0.f, "%.2f");
+    *v = std::clamp(*v, typedLo, typedHi);
+    ImGui::SameLine();
+    ImGui::TextUnformatted(label);
+    ImGui::PopID();
+}
+
+// What a feature kept to the main weapon does about what is in the hand, as
+// the overlay last looked (fire::Hand): `does` with the weapon out, `instead`
+// with anything else in the hand or nothing read.
+static void handNote(uint8_t hand, const char* does, const char* instead) {
+    switch (hand) {
+    case fire::kHandMain:
+        ImGui::TextDisabled("The main weapon is out, so it %s.", does);
+        break;
+    case fire::kHandOther:
+        ImGui::TextDisabled("Something else is in the hand,\nso %s.", instead);
+        break;
+    case fire::kHandUnread:
+        ImGui::TextDisabled("What is in the hand cannot be read,\nso %s.", instead);
+        break;
+    default:
+        ImGui::TextDisabled("offsets.cfg cannot say what is in the hand yet,\n"
+                            "so this changes nothing.");
+        break;
+    }
+}
+
 static void drawSettingsPanel(const Status& st) {
     // The panel fills the window; the window itself is what the user moves and
     // resizes, so ImGui does not draw a second set of chrome inside it.
@@ -82,12 +134,15 @@ static void drawSettingsPanel(const Status& st) {
     ImGui::SameLine();
     ImGui::TextDisabled("| %d entities", st.entityCount);
     if (g_aimEnabled) {
+        const bool notMain = st.aimHeld && !fire::lets((fire::Hand)st.aimHand);
         ImGui::SameLine();
-        ImGui::TextColored(st.aimSuppressed || st.aimKillPaused
+        ImGui::TextColored(notMain || st.aimSuppressed || st.aimKillPaused || st.aimLostWaiting
                                              ? ImVec4(1.0f, 0.8f, 0.3f, 1.0f)
                            : st.aimHeld       ? kAccent
                                              : ImVec4(0.6f, 0.6f, 0.6f, 1.0f),
-                           st.aimKillPaused ? "| aim paused (kill)"
+                           notMain          ? "| aim let go (not the main weapon)"
+                           : st.aimKillPaused ? "| aim paused (kill)"
+                           : st.aimLostWaiting ? "| aim waiting (behind cover)"
                            : st.aimSuppressed ? "| aim released"
                            : st.aimHeld     ? "| AIM" : "| aim");
     }
@@ -97,6 +152,12 @@ static void drawSettingsPanel(const Status& st) {
                                           : ImVec4(0.6f, 0.6f, 0.6f, 1.0f),
                            st.trigOnTarget ? "| TRIG" : "| trig");
     }
+    if (g_rapidEnabled) {
+        ImGui::SameLine();
+        ImGui::TextColored(st.rapidOn == 2 ? kAccent
+                                          : ImVec4(0.6f, 0.6f, 0.6f, 1.0f),
+                           st.rapidOn == 2 ? "| RAPID" : "| rapid");
+    }
     ImGui::Separator();
 
     if (ImGui::BeginTabBar("umbra_tabs")) {
@@ -104,6 +165,9 @@ static void drawSettingsPanel(const Status& st) {
     if (ImGui::BeginTabItem("ESP")) {
         ImGui::Checkbox("Boxes",       &g_espBoxes);
         ImGui::Checkbox("Skeleton",    &g_espSkeleton);
+        // A player turned into a prop gets a circle on the prop's own box; the
+        // X stays for behind cover.
+        ImGui::Checkbox("Props as players (skeleton, no circle)", &g_espPropSkeleton);
         ImGui::Checkbox("Outline",     &g_espOutline);
         if (g_espOutline) {
             ImGui::SameLine();
@@ -215,8 +279,34 @@ static void drawSettingsPanel(const Status& st) {
 
         const char* btns[] = { "Right mouse (ADS)", "Left mouse", "Either" };
         ImGui::Combo("Hold", &g_aimButton, btns, 3);
-        const char* bones[] = { "Head", "Chest", "Body", "Legs" };
-        ImGui::Combo("Target bone", &g_aimBone, bones, 4);
+        ImGui::Checkbox("Main weapon only##aim", &g_aimMainOnly);
+        ImGui::SameLine();
+        ImGui::TextDisabled(g_aimMainOnly ? "(lets go while anything else is out)"
+                                          : "(pulls with gadgets out too)");
+        if (g_aimMainOnly)
+            handNote(st.aimHand, "pulls", "it lets go");
+        const char* bones[] = { "Head", "Chest", "Body", "Legs", "Whole body" };
+        ImGui::Combo("Target bone", &g_aimBone, bones, 5);
+        if (g_aimBone == 4) {
+            ImGui::Checkbox("Include legs", &g_aimLegs);
+            if (!g_aimLegs) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("(head, body and arms; the trigger too)");
+            }
+        } else {
+            ImGui::Checkbox("Whole part, not a point", &g_aimZone);
+        }
+        if (g_aimBone == 4 || g_aimZone) {
+            ImGui::TextDisabled("Free while on it; pulled back in the shortest way once off.");
+            ImGui::SliderFloat("Pull in", &g_aimZoneDepth, 0.f, 0.9f, "%.2f");
+            ImGui::SameLine();
+            ImGui::TextDisabled("(of the way to the middle)");
+            // One body for both: where the aim lets go is where the trigger fires.
+            ImGui::SliderFloat("Body size##aim", &g_trigSizeScale, 0.0f, 3.0f, "%.2f");
+            ImGui::SameLine();
+            ImGui::TextDisabled(g_trigSizeScale <= 0.05f ? "(trigger on pixels; true size)"
+                                                        : "(the trigger's too)");
+        }
 
         ImGui::Separator();
         ImGui::TextDisabled("Motion");
@@ -225,8 +315,14 @@ static void drawSettingsPanel(const Status& st) {
         if (g_aimSmoothMode == 1)
             ImGui::SliderFloat("Inertia", &g_aimInertia, 0.f, 1.f, "%.2f");
         ImGui::Checkbox("Predict moving targets", &g_aimPredict);
-        if (g_aimPredict)
+        if (g_aimPredict) {
             ImGui::SliderFloat("Lead (ms)", &g_aimLeadMs, 0.f, 120.f, "%.0f");
+            // Only a shot that takes time to arrive needs leading by its flight,
+            // and one that drops on the way is led as if it flew straight.
+            ImGui::SliderFloat("Shot speed (m/s)", &g_aimShotSpeed, 0.f, 1000.f, "%.0f");
+            ImGui::SameLine();
+            ImGui::TextDisabled(g_aimShotSpeed <= 0.f ? "(arrives at once)" : "(led by its flight too)");
+        }
         // The curve shapes the path whatever button drives the aim, so it is
         // not tied to the quick-scope button condition below.
         ImGui::Checkbox("Curved pull", &g_aimCurve);
@@ -237,10 +333,23 @@ static void drawSettingsPanel(const Status& st) {
             ImGui::SameLine(); ImGui::TextDisabled("(lower = wider)");
             ImGui::SliderFloat("Bow: up/down -> sideways", &g_aimCurveY, 0.5f, 20.f, "%.2f");
             ImGui::SameLine(); ImGui::TextDisabled("(lower = wider)");
+            ImGui::BeginDisabled(g_aimCurveRandom);
             ImGui::Checkbox("Arc above", &g_aimCurveAbove);
             ImGui::SameLine(); ImGui::TextDisabled(g_aimCurveAbove ? "" : "(below)");
+            ImGui::EndDisabled();
+            ImGui::Checkbox("Either side, at random", &g_aimCurveRandom);
+            ImGui::SameLine(); ImGui::TextDisabled("(picked as each pull starts)");
             ImGui::SliderFloat("Curve jitter (%)", &g_aimCurveJitter, 0.f, 25.f, "%.1f");
         }
+        // See hand.hpp: both ride on the pull, whichever smoothing drives it.
+        ImGui::Checkbox("Hand noise", &g_aimNoise);
+        ImGui::SameLine();
+        ImGui::TextDisabled("(wander, shake, push noise)");
+        if (g_aimNoise)
+            ImGui::SliderFloat("Amount##noise", &g_aimNoiseAmt, 0.f, 4.f, "%.2f");
+        ImGui::Checkbox("Land short, then correct", &g_aimReach);
+        ImGui::SameLine();
+        ImGui::TextDisabled("(or past, on a new target)");
 
         // Quick scope only means something when the aim is on a different
         // button from the shot. On "Left mouse" or "Either" the trigger IS the
@@ -268,9 +377,18 @@ static void drawSettingsPanel(const Status& st) {
             ImGui::TextDisabled(g_aimKillRestoreMs == 0 ? "(next press)" : "");
         }
 
+        // Only aiming at visible players does the aim leave someone for going
+        // behind cover, so only then is there anything to wait for.
+        ImGui::Checkbox("Wait when the target goes behind cover", &g_aimLostWait);
+        ImGui::SameLine();
+        ImGui::TextDisabled(g_aimVisibleOnly ? "(before the next target)" : "(needs Aim: visible only)");
+        if (g_aimLostWait)
+            ImGui::SliderInt("Wait (ms)##lost", &g_aimLostWaitMs, 0, 1500);
+
         ImGui::Separator();
         ImGui::TextDisabled("Target choice");
         ImGui::SliderFloat("Near me <-> crosshair", &g_aimTargetBias, 0.f, 1.f, "%.2f");
+        ImGui::SliderFloat("Prefer low health", &g_aimWeakBias, 0.f, 1.f, "%.2f");
         ImGui::Checkbox("Sticky target", &g_aimSticky);
         if (g_aimSticky)
             ImGui::SliderFloat("Stickiness", &g_aimStickiness, 1.0f, 3.0f, "%.2f");
@@ -291,10 +409,16 @@ static void drawSettingsPanel(const Status& st) {
         ImGui::Separator();
         ImGui::Text("%d in range", st.aimTargetCnt);
         ImGui::SameLine();
-        if (st.aimKillPaused)
+        if (st.aimHeld && !fire::lets((fire::Hand)st.aimHand))
+            ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "  let go (not the main weapon)");
+        else if (st.aimKillPaused)
             ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "  paused (kill)");
+        else if (st.aimLostWaiting)
+            ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "  waiting (behind cover)");
         else if (st.aimSuppressed)
             ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "  released (shot)");
+        else if (st.aimHeld && st.aimInside)
+            ImGui::TextColored(kAccent, "  on the body, free");
         else
             ImGui::TextColored(st.aimHeld ? kAccent
                                          : ImVec4(0.6f, 0.6f, 0.6f, 1.0f),
@@ -305,8 +429,9 @@ static void drawSettingsPanel(const Status& st) {
     if (ImGui::BeginTabItem("Trigger")) {
         ImGui::Checkbox("Enabled##trig", &g_trigEnabled);
         ImGui::SameLine();
-        ImGui::TextDisabled(g_aimEnabled ? "(fires at the aimed point)"
-                                         : "(fires on the body)");
+        ImGui::TextDisabled(!g_aimEnabled                   ? "(fires on the body)"
+                            : (g_aimBone == 4 || g_aimZone) ? "(fires on the aimed part)"
+                                                           : "(fires at the aimed point)");
         const char* trigBtns[] = { "Right mouse held", "Always on" };
         ImGui::Combo("Activate", &g_trigButton, trigBtns, 2);
 
@@ -352,6 +477,8 @@ static void drawSettingsPanel(const Status& st) {
         ImGui::Separator();
         if (!g_trigEnabled)
             ImGui::TextDisabled("disabled");
+        else if (st.rapidOn)
+            ImGui::TextDisabled("standing down while rapid fire has the button");
         else if (!st.trigHeld)
             ImGui::TextDisabled("waiting for the activate button");
         else if (st.trigOnTarget)
@@ -362,6 +489,124 @@ static void drawSettingsPanel(const Status& st) {
                                "no target   off by %.1f px", st.trigOnTargetPx);
         else
             ImGui::TextDisabled("no target   nothing in the way");
+        ImGui::EndTabItem();
+    }
+
+    if (ImGui::BeginTabItem("Rapid fire")) {
+        ImGui::Checkbox("Enabled##rapid", &g_rapidEnabled);
+        ImGui::SameLine();
+        ImGui::TextDisabled("(clicks the left button for as long as you hold one)");
+        ImGui::TextDisabled("For a gun that fires once a click.");
+        const char* rapidBtns[] = { "Left mouse held", "Right mouse held", "Middle mouse held" };
+        ImGui::Combo("Fire while", &g_rapidButton, rapidBtns, 3);
+        // The left button is the one being clicked, so held by the hand it has
+        // no click left to give: the kernel module has to keep the hand's own
+        // press from the game, and the clicks go out through a second pointer.
+        if (g_rapidButton == 0) {
+            const ImVec4 warn(1.0f, 0.8f, 0.3f, 1.0f);
+            if (st.rapidLeft == 1)
+                ImGui::TextColored(warn, "The left button needs the kernel module loaded:\n"
+                                         "it has to keep your own press from the game.");
+            else if (st.rapidLeft == 2)
+                ImGui::TextColored(warn, "The kernel module that is loaded is an older one.\n"
+                                         "Build kmod again and load the new one.");
+            else if (st.rapidLeft == 3)
+                ImGui::TextColored(warn, "No second pointer to click with: /dev/uinput cannot be opened.");
+            else
+                ImGui::TextDisabled("Your own press is kept from the game while this is on,\n"
+                                    "and the clicks go out through a second pointer.");
+        }
+        // Kept to the main weapon, it clicks only while that is out, once
+        // offsets.cfg can say what is in the hand: see fire::Hand.
+        ImGui::Checkbox("Main weapon only##rapid", &g_rapidMainOnly);
+        ImGui::SameLine();
+        ImGui::TextDisabled(g_rapidMainOnly ? "(a gadget gets your own click)"
+                                            : "(clicks for gadgets too)");
+        if (g_rapidMainOnly)
+            handNote(st.rapidHand, "clicks", "your own click goes through as it is");
+
+        ImGui::Separator();
+        sliderTyped("rapidrate", "Clicks a second", &g_rapidRate, 1.f, 30.f, 1.f, 30.f, "%.1f");
+        // The game takes a click as a click only if each half of it outlasts
+        // one of its frames, which is what this number is: see fire.hpp.
+        if (st.rapidCapHz > 0.f && g_rapidRate > st.rapidCapHz + 0.05f) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(the game's frames allow %.1f)", st.rapidCapHz);
+        }
+
+        ImGui::Spacing();
+        ImGui::TextDisabled("Random delay: each click comes this much off the rate, picked");
+        ImGui::TextDisabled("anew each time between the two. Negative is earlier.");
+        sliderTyped("rapidfrom", "from", &g_rapidDelayFrom, -100, 100, -1000, 1000, "%d ms");
+        sliderTyped("rapidto",   "to",   &g_rapidDelayTo,   -100, 100, -1000, 1000, "%d ms");
+        {
+            // What the three settings come to, so a delay earlier than the
+            // frames allow is seen not to be given.
+            const double floorSec = st.rapidCapHz > 0.f ? 1.0 / st.rapidCapHz : 0.0;
+            const fire::Gaps g = fire::gaps(g_rapidRate, g_rapidDelayFrom * 0.001,
+                                            g_rapidDelayTo * 0.001, floorSec);
+            ImGui::TextDisabled("clicks %.0f to %.0f ms apart, %.1f a second on the whole",
+                                g.least * 1000.0, g.most * 1000.0, 1.0 / g.mean);
+        }
+
+        ImGui::Spacing();
+        ImGui::Checkbox("Delay the first shot", &g_rapidStart);
+        ImGui::SameLine();
+        ImGui::TextDisabled("(hold the button, and it fires after the wait)");
+        if (g_rapidStart)
+            sliderTyped("rapidstart", "the same every time", &g_rapidStartMs, 0, 1000, 0, 5000, "%d ms");
+
+        // The aim lets go for the kick of each shot and is back in time for the
+        // next: see fire::Rest. It goes by rapid fire's shots, not by which
+        // button the aim itself is on.
+        ImGui::Spacing();
+        ImGui::Checkbox("Pause the aim between shots", &g_rapidAimRest);
+        ImGui::SameLine();
+        ImGui::TextDisabled("(whatever button the aim is on)");
+        if (g_rapidAimRest) {
+            ImGui::TextDisabled("It lets go this long after each shot, picked anew between the two.\n"
+                                "Negative is before the shot.");
+            sliderTyped("restfrom", "from", &g_rapidRestOffFrom, -100, 100, -1000, 1000, "%d ms");
+            sliderTyped("restto",   "to",   &g_rapidRestOffTo,   -100, 100, -1000, 1000, "%d ms");
+            sliderTyped("restlead", "and is back this long before the next shot",
+                        &g_rapidRestLeadMs, 0, 300, 0, 1000, "%d ms");
+            ImGui::TextDisabled("That moved by a pick of its own between these two. Negative is earlier.");
+            sliderTyped("leadfrom", "from", &g_rapidRestLeadFrom, -100, 100, -1000, 1000, "%d ms");
+            sliderTyped("leadto",   "to",   &g_rapidRestLeadTo,   -100, 100, -1000, 1000, "%d ms");
+            // What is left of the gap between shots once both ends are taken
+            // off it, so a rate too fast for any rest at all shows as one.
+            const double floorSec = st.rapidCapHz > 0.f ? 1.0 / st.rapidCapHz : 0.0;
+            const double gap = fire::gaps(g_rapidRate, g_rapidDelayFrom * 0.001,
+                                          g_rapidDelayTo * 0.001, floorSec).mean * 1000.0;
+            const double rests = gap - g_rapidRestLeadMs
+                               + 0.5 * (g_rapidRestLeadFrom + g_rapidRestLeadTo)
+                               - 0.5 * (g_rapidRestOffFrom + g_rapidRestOffTo);
+            if (rests > 0.5)
+                ImGui::TextDisabled("the aim rests about %.0f ms of the %.0f between shots",
+                                    std::min(rests, gap), gap);
+            else
+                ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f),
+                                   "at this rate there are %.0f ms between shots: no time to rest", gap);
+        }
+
+        ImGui::Separator();
+        if (!g_rapidEnabled)
+            ImGui::TextDisabled("disabled");
+        else if (!st.vmouseReady)
+            ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "no mouse to click with");
+        else if (st.rapidOn == 2)
+            ImGui::TextColored(kAccent, "FIRING   %.1f a second", st.rapidHz);
+        else if (st.rapidOn == 1)
+            ImGui::TextDisabled("held   the first click is on its way");
+        else
+            ImGui::TextDisabled(g_rapidButton == 0 && st.rapidLeft ? "cannot use the left button, see above"
+                                : g_rapidButton == 0 ? "waiting for the left mouse button"
+                                : g_rapidButton == 2 ? "waiting for the middle mouse button"
+                                                     : "waiting for the right mouse button");
+        if (g_rapidEnabled && g_trigEnabled)
+            ImGui::TextDisabled("The triggerbot waits while this fires.");
+        ImGui::TextDisabled("Each hold goes to rapid.log beside settings.cfg. PAGE DOWN in the game marks "
+                            "a shot that should not have come.");
         ImGui::EndTabItem();
     }
 
@@ -386,20 +631,30 @@ static void drawSettingsPanel(const Status& st) {
         }
         ImGui::SliderFloat("Tolerance (s)", &g_visTolerance, 0.01f, 0.40f, "%.3f");
         ImGui::SameLine(); ImGui::TextDisabled("(lower drops cover faster)");
-        // A stamp is written by the render thread, a frame or so behind, and it
-        // is read here at a rate of its own, so two of the game's frames is the
-        // least slack the verdict will take whatever the slider says. Showing
-        // the number it actually used says when the slider is being overruled.
+        // The verdict goes by frames: a stamp counts while it belongs to the
+        // newest frame drawn or the one before it, since a read can land while
+        // the renderer is part way through stamping one. The slider can only
+        // add to that, and showing the number in use says when it does not.
         if (st.visFrameMs > 0.f) {
             if (st.visTolMs > g_visTolerance * 1000.f + 0.5f)
-                ImGui::TextDisabled("frame %.1f ms, so it waits %.0f ms (two frames)",
+                ImGui::TextDisabled("frame %.1f ms, so it waits %.0f ms",
                                     st.visFrameMs, st.visTolMs);
             else
                 ImGui::TextDisabled("frame %.1f ms, waiting %.0f ms",
                                     st.visFrameMs, st.visTolMs);
         }
-        ImGui::TextDisabled(st.visWorldClock ? "timed from the newest stamp, the frame from the world's clock"
-                                             : "timed from the newest stamp, the frame from the stamps");
+        ImGui::TextDisabled(st.visWorldClock ? "frames counted by the game's own clock: a stall hides nobody"
+                                             : "frames counted by the wall clock, with two frames of slack");
+        // Line of sight through the engine's PhysX query scene: the shapes the
+        // game itself traces against, so what stops a ray is what stops the game's.
+        ImGui::Checkbox("Check the line of sight through the engine's PhysX scene", &g_visPhysX);
+        if (!st.visPhysXReady)
+            ImGui::TextDisabled("offsets.cfg cannot reach the PhysX query scene yet, so the stamp decides alone");
+        else if (!g_visPhysX)
+            ImGui::TextDisabled("off: the stamp decides alone");
+        else
+            ImGui::TextDisabled("overriding the stamp on %d player%s this pass",
+                                (int)st.visPhysXHits, st.visPhysXHits == 1 ? "" : "s");
         // Which of the engine's two stamps is being read: the one for being
         // drawn at all, or the one for being drawn on your screen.
         if (st.visFieldSure)
@@ -574,6 +829,9 @@ int menuMain(SharedState* sh) {
         if (WindowShouldClose() && visible) {
             visible = false;
             ovl::setVisible(false, false);
+            // The overlay holds the aim, the trigger and rapid fire back for
+            // as long as this says the menu is up.
+            sh->menuVisible.store(0);
             ovl::focusGame(sh->gamePid);
         }
 

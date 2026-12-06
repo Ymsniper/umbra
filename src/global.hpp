@@ -12,6 +12,10 @@
 #include <string>
 #include <vector>
 
+// Each class's total health, Light, Medium and Heavy, as the game's balance
+// sets them. They move with balance patches, so they are kept here alone.
+inline constexpr double kClassMaxHealth[3] = {175.0, 250.0, 325.0};
+
 struct EntityData {
     bool      valid       = false;
     // Head/feet in world space, from the skeleton. The bone array is
@@ -29,6 +33,7 @@ struct EntityData {
     // The player state's address: the same player for the whole match, across
     // respawns, so anything drawn over time can follow one player.
     uintptr_t id          = 0;
+    uintptr_t pawn        = 0;   // this frame's body, for reading what it owns later in the frame
     bool      isSelf      = false;
     bool      isTeammate  = false;   // same SquadIndex as the local player
     // In the player list with no health on its pawn, or with the game's own
@@ -56,6 +61,20 @@ struct EntityData {
     int     rigCount  = 0;
     FVector rigBones[128] = {};
     const void* rig   = nullptr;      // const skel::Rig*
+    uintptr_t mesh    = 0;            // the mesh component the stamps were read from
+    // A Light turned into a prop: the static mesh of its own that is drawn in
+    // place of its skeleton, and that mesh's box, an origin and a half size.
+    uintptr_t prop    = 0;
+    FVector   propAt{}, propHalf{};
+    // And for the log, what of the body was in the renderer then: its own
+    // mesh, and how many other meshes of its class; and how long, in seconds,
+    // its own mesh had been out of the renderer.
+    bool      propOwnMesh = false;
+    int       propParts   = 0;
+    float     propOutFor  = 0.f;
+    // Meshes of its own mesh's class that draw the body while that mesh is
+    // hidden, as some skins do: how many, 0 when the mesh draws it itself.
+    int       drawnParts = 0;
 
     // Cached screen projections (filled by render side)
     Vec2    screenBones[80] = {};
@@ -109,7 +128,15 @@ inline float g_espTextSize  = 13.f;
 inline bool  g_aimEnabled   = false;  // master toggle (hotkey + menu)
 inline bool  g_aimHeld      = false;  // set by the X11 poll: fire button down
 inline int   g_aimButton    = 0;      // 0 = RMB (ADS), 1 = LMB, 2 = either
-inline int   g_aimBone      = 1;      // 0 head, 1 chest, 2 body, 3 legs
+inline int   g_aimBone      = 1;      // 0 head, 1 chest, 2 body, 3 legs, 4 whole body
+// The chosen part's whole shape rather than a point on it: the crosshair is
+// left alone while it is on the part, and pulled back in by the shortest way
+// once it is off. The whole body is always aimed at this way, having no one
+// point to aim at.
+inline bool  g_aimZone      = false;
+inline float g_aimZoneDepth = 0.5f;   // how far in before it lets go, of the way to the middle
+inline bool  g_aimLegs      = true;   // the whole body takes in the legs
+inline bool  g_aimInside    = false;  // runtime: on the part, and left alone
 inline float g_aimSmooth    = 1.2f;   // 1 = instant snap, higher = slower pull
 inline float g_aimFovPx     = 301.f;  // only engage within N px of the crosshair
 inline float g_aimMaxDist   = 111.f;  // metres
@@ -120,6 +147,9 @@ inline float g_aimHeadLift  = 0.045f;
 
 // ── the skeleton, as ONE feature
 inline bool  g_espSkeleton  = false;
+// A Light turned into a prop is drawn as the prop, its box marked with a
+// circle; with this on, as the player it is, skeleton and all, with no circle.
+inline bool  g_espPropSkeleton = false;
 // The body's own silhouette, traced from its mesh (body.hpp, outline.hpp).
 inline bool  g_espOutline      = false;
 inline float g_espOutlineWidth = 2.0f;   // the band's width in pixels
@@ -127,6 +157,10 @@ inline int   g_espOutlineFill  = 40;     // how much colour shows inside, of 255
 inline int   g_outlineTubes    = 0;      // runtime: players outlined from tubes
 // and not for normal use. See render.hpp.
 inline float g_aimTargetBias = 1.0f;
+// How much a player's health left counts toward taking them, against the
+// crosshair-or-distance score: 0 not at all, 1 as much as that whole score.
+// Health left, not a share of it: it is the shots still needed that matter.
+inline float g_aimWeakBias   = 0.0f;
 
 inline bool  g_aimSticky     = true;
 inline float g_aimStickiness = 1.35f;   // challenger must be this much better
@@ -159,9 +193,36 @@ inline int   g_trigActivateMs  = 0;      // ms after the button is HELD before t
 inline int   g_trigDelayMs     = 0;      // ms ON-TARGET before firing (humanize)
 inline int   g_trigHoldMs      = 25;     // how long the click is held
 inline int   g_trigCooldownMs  = 45;     // min ms between shots (rate limit)
+
+// ── rapid fire: clicks while the right button is held, see fire.hpp
+inline bool  g_rapidEnabled    = false;
+inline int   g_rapidButton     = 0;      // held to fire: 0 = left mouse, 1 = right, 2 = middle
+inline float g_rapidRate       = 10.f;   // clicks a second asked for
+inline bool  g_rapidStart      = false;  // wait before the first click of a hold,
+inline int   g_rapidStartMs    = 150;    // this long: the same every time
+inline int   g_rapidDelayFrom  = -10;    // ms each click comes off the rate, picked at
+inline int   g_rapidDelayTo    = 15;     // random between the two; negative is earlier
+// Only while the main weapon is out, once offsets.cfg can say what is in the
+// hand (fire::Hand). Off, it clicks for anything held, gadgets too.
+inline bool  g_rapidMainOnly   = true;
+// The aim lets go at each of rapid fire's shots and is taken up again before
+// the next: see fire::Rest. Whatever button the aim itself is on.
+inline bool  g_rapidAimRest      = false;
+inline int   g_rapidRestOffFrom  = 0;    // ms after the shot that it lets go, picked between
+inline int   g_rapidRestOffTo    = 10;   //   the two; negative is before the shot
+inline int   g_rapidRestLeadMs   = 40;   // ms before the next shot that it is taken up again,
+inline int   g_rapidRestLeadFrom = -10;  //   moved by a pick between these two: negative
+inline int   g_rapidRestLeadTo   = 10;   //   is earlier
+// Our own pawn as the reader last found it, 0 while there is none: rapid
+// fire's thread and the aim look through it at what is in the hand, each on
+// its own clock.
+inline std::atomic<uintptr_t> g_localPawn{ 0 };
 // already fires at the exact bone the aimbot targets.
 inline bool  g_aimPredict   = true;
 inline float g_aimLeadMs    = 35.f;    // ms of lead; ~ reader + present latency
+// How fast the shot flies, metres a second, so a moving player is also led
+// by the time it takes to get there. 0 is a shot that arrives at once.
+inline float g_aimShotSpeed = 0.f;
 
 // QUICK SCOPE. A sniper's recoil is part of aiming it, and an assist that keeps
 // pulling through the shot fights that. With this on, firing hands control back
@@ -177,7 +238,14 @@ inline bool  g_aimCurve       = false;
 inline float g_aimCurveX      = 1.30f;   // sideways travel bows the path up/down
 inline float g_aimCurveY      = 3.90f;   // up/down travel bows it sideways
 inline bool  g_aimCurveAbove  = true;    // arc above the straight line, or below
+inline bool  g_aimCurveRandom = false;   // or either, picked as each pull starts
 inline float g_aimCurveJitter = 1.0f;    // per-frame variation, percent
+// A hand's wander, shake and push noise on the pull, and a first reach that
+// falls short or runs past and is corrected: see hand.hpp. The amount scales
+// the noise from the amounts a hand was measured at.
+inline bool  g_aimNoise       = false;
+inline float g_aimNoiseAmt    = 1.0f;
+inline bool  g_aimReach       = false;
 
 inline bool  g_aimQuickScope     = false;
 inline int   g_aimQuickRestoreMs = 0;      // 0 = only on the next ADS press
@@ -190,6 +258,17 @@ inline bool  g_aimKillPause      = false;
 inline int   g_aimKillRestoreMs  = 0;      // 0 = only on the next press
 inline bool  g_aimKillPaused     = false;  // runtime: paused by a kill
 inline std::chrono::steady_clock::time_point g_aimKillAt{};   // runtime
+// Wait when the target goes behind cover: the player the aim is pulling onto
+// steps out of sight, and instead of swinging onto whoever is next the aim
+// holds still this long, in case they come straight back out.
+inline bool  g_aimLostWait       = false;
+inline int   g_aimLostWaitMs     = 300;
+inline bool  g_aimLostWaiting    = false;  // runtime: holding for a target behind cover
+// Only while the main weapon is out, once offsets.cfg can say what is in the
+// hand (fire::Hand): a gadget is thrown or placed where the hand points it,
+// and an aim pulling the view meanwhile puts it somewhere else.
+inline bool  g_aimMainOnly       = false;
+inline int   g_aimHand           = 0;      // runtime: the fire::Hand this frame looked at
 inline bool  g_trigSkeleton    = false;
 inline int   g_trigSkelPart    = 0;      // 0 head, 1 chest, 2 body, 3 legs, 4 ALL body
 inline bool  g_trigOnTarget    = false;  // runtime: is the crosshair on target now
@@ -223,6 +302,14 @@ inline bool   g_trigVisibleOnly= false;  // trigger: hold fire on hidden players
 inline int    g_visStyle       = 1;
 inline int    g_visDimAlpha    = 60;      // alpha for players you cannot hit
 inline float  g_visXThick      = 2.5f;    // stroke width of the "behind cover" X
+// The line of sight against the level's solid pieces. A stamp says the game
+// drew a player, which it does through its cull box for a while after they
+// PhysX line-of-sight: when QueryObj_Pruner0 is in the cfg, raycast through
+// the game's own collision shapes and let the result override the stamp
+// verdict. The stamp is kept as a fast first pass; PhysX takes over on the
+// frames a cached ray is ready.
+inline bool   g_visPhysX       = true;
+inline int    g_visPhysXHits   = 0;        // runtime: players PhysX had a ray result for this pass
 inline float g_trigSizeScale   = 1.0f;   // 0 = pure pixels, 1 = true part size
 // FLOOR. Size-scaling is right in principle but collapses at range: a head 8 px
 // tall gives 8*0.06 = 0.48 px of tolerance, finer than the projection's own

@@ -41,15 +41,15 @@ struct SonarFrame {
     SonarBlip blips[kSharedBlips];
 };
 
-// Light 150, Medium 250, Heavy 350. Nearest wins, so a health buff or a class
-// that is not one of the three still lands on something sensible.
+// The class whose total is nearest (kClassMaxHealth), so a health buff or a
+// class that is not one of the three still lands on something sensible.
 inline uint8_t classFromMaxHealth(double maxHp) {
     if (maxHp < 50.0) return 3;
-    const double table[3] = { 150.0, 250.0, 350.0 };
     uint8_t best = 3;
     double bestErr = 1e18;
     for (uint8_t i = 0; i < 3; i++) {
-        const double err = maxHp > table[i] ? maxHp - table[i] : table[i] - maxHp;
+        const double t = kClassMaxHealth[i];
+        const double err = maxHp > t ? maxHp - t : t - maxHp;
         if (err < bestErr) { bestErr = err; best = i; }
     }
     return best;
@@ -69,16 +69,26 @@ struct Status {
     int16_t  visBehindNear  = -1;   // % drawn while behind you, within 50 m
     float    visTolMs       = 0.f;
     uint8_t  visWorldClock  = 0;
+    uint8_t  visPhysXReady  = 0;      // 1 when offsets.cfg can reach the PhysX query scene
+    int32_t  visPhysXHits   = 0;      // players PhysX had a ray result for this pass
     uint64_t kmodOk         = 0;
     uint64_t kmodFellBack   = 0;
     uint8_t  aimHeld        = 0;
     uint8_t  aimSuppressed  = 0;
     uint8_t  aimKillPaused  = 0;
+    uint8_t  aimLostWaiting = 0;
+    uint8_t  aimInside      = 0;    // on a whole part, and left alone
+    uint8_t  aimHand        = 0;    // what the hand held this frame, kept to the main weapon: see fire::Hand
     int8_t   visFieldOff    = 0;
     uint8_t  visFieldSure   = 0;
     uint8_t  trigHeld       = 0;
     uint8_t  trigOnTarget   = 0;
     uint8_t  trigUsedMesh   = 0;
+    uint8_t  rapidOn        = 0;    // 1 its button is held, 2 and it is clicking
+    float    rapidHz        = 0.f;  // the rate in use
+    float    rapidCapHz     = 0.f;  // the most the game's frames allow
+    uint8_t  rapidLeft      = 0;    // why the left button cannot work it: see fire::g_rapidLeft
+    uint8_t  rapidHand      = 0;    // what the hand held at the last look: see fire::Hand
     int32_t  bodyShown      = 0;
     int32_t  outlineTubes   = 0;
     int32_t  bodyBuilt      = 0;

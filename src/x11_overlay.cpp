@@ -502,6 +502,14 @@ bool rmbDown() {
     return (mask & Button3Mask) != 0;      // Button2 is middle, not right
 }
 
+bool mmbDown() {
+    if (!g_dpy) return false;
+    ::Window r, c; int rx, ry, wx, wy; unsigned mask = 0;
+    if (!XQueryPointer(g_dpy, DefaultRootWindow(g_dpy),
+                       &r, &c, &rx, &ry, &wx, &wy, &mask)) return false;
+    return (mask & Button2Mask) != 0;
+}
+
 bool pointer(int& x, int& y, bool& lmb, bool& rmb) {
     if (!g_dpy || !g_win) return false;
     ::Window r, c; int rx, ry, wx, wy; unsigned mask = 0;

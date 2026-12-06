@@ -77,6 +77,7 @@ void cycleGameWindow(pid_t gamePid);
 // keys never reach its event queue; these read the server directly instead.
 bool lmbDown();
 bool rmbDown();
+bool mmbDown();
 bool keyDown(int key);          // see Key below
 
 // Pointer position in overlay-local pixels, with the two buttons. Queried

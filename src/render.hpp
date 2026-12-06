@@ -5,6 +5,7 @@
 // assist and triggerbot. The settings menu is a separate process.
 #include <cstdint>
 #include "vmouse.hpp"
+#include "fire.hpp"
 #include <cstdlib>
 #include <chrono>
 #include "global.hpp"
@@ -16,6 +17,7 @@
 #include "hitbox.hpp"
 #include "body.hpp"
 #include "outline.hpp"
+#include "hand.hpp"
 #include <map>
 #include <thread>
 #include <rlgl.h>
@@ -113,9 +115,13 @@ inline void drawEntity(const Font& font, const EntityData& ent,
     };
     const Color colA  = withA(col, visDim);
     const float thick = std::max(0.5f, g_espThickness);
+    // A player turned into a prop is drawn as the prop: its own box with a
+    // circle in it, which says prop, never the X, which says behind cover.
+    // Asked for, they are drawn as the player they are instead.
+    const bool asProp = ent.prop && !g_espPropSkeleton;
 
     // the composed rig
-    if (g_espSkeleton && ent.hasRig && ent.rig && ent.rigCount > 1) {
+    if (g_espSkeleton && !asProp && ent.hasRig && ent.rig && ent.rigCount > 1) {
         const skel::Rig* rg = static_cast<const skel::Rig*>(ent.rig);
         const Color rigCol = withA(rgba(120, 255, 160), visDim);
         static const int kBodyBones[] = { 1,  4,  7,  8,  9, 10, 11, 31, 32,
@@ -145,7 +151,29 @@ inline void drawEntity(const Font& font, const EntityData& ent,
     if (g_espBoxes) {
         Vec2 head{}, foot{};
         bool headOk = false, footOk = false;
-        {
+        float propW = -1.f, propX = 0.f;
+        if (asProp) {
+            // The prop's box as it lands on screen: all eight corners.
+            float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+            int on = 0;
+            for (int i = 0; i < 8; i++) {
+                const FVector c(ent.propAt.X + ((i & 1) ? ent.propHalf.X : -ent.propHalf.X),
+                                ent.propAt.Y + ((i & 2) ? ent.propHalf.Y : -ent.propHalf.Y),
+                                ent.propAt.Z + ((i & 4) ? ent.propHalf.Z : -ent.propHalf.Z));
+                Vec2 s;
+                if (!worldToScreen(vp, c, s, sw, sh)) continue;
+                x0 = std::min(x0, s.x); x1 = std::max(x1, s.x);
+                y0 = std::min(y0, s.y); y1 = std::max(y1, s.y);
+                on++;
+            }
+            if (on == 8 && x1 > x0 && y1 > y0) {
+                propX = (x0 + x1) * 0.5f;
+                propW = x1 - x0;
+                head = {propX, y0};
+                foot = {propX, y1};
+                headOk = footOk = true;
+            }
+        } else {
             // Prefer the real skeleton: the head bone is root-parented so it
             // needs no hierarchy, and ComponentToWorld's translation is the mesh
             // origin, which sits at the feet. Falls back to the capsule
@@ -191,8 +219,8 @@ inline void drawEntity(const Font& font, const EntityData& ent,
             // size. Width is derived from the clamped height either way, so
             // the box keeps its proportions.
             if (g_boxMinPx > 0.f && h2f < g_boxMinPx) h2f = g_boxMinPx;
-            const float width = h2f * 0.40f;   // human aspect over the full span
-            const float cx    = (head.x + foot.x) * 0.5f;
+            const float width = propW > 0.f ? propW : h2f * 0.40f;   // human aspect over the full span
+            const float cx    = propW > 0.f ? propX : (head.x + foot.x) * 0.5f;
 
             static const bool rDbg = getenv("ESP_DEBUG") != nullptr;
             static int rectDbg = 0;
@@ -208,7 +236,13 @@ inline void drawEntity(const Font& font, const EntityData& ent,
             // WHICH squad he is on; the X says you cannot hit him from here.
             // Drawn at full master alpha rather than the dimmed one, so the
             // marker stays readable while the box itself fades back.
-            if (visDim) {
+            if (asProp) {
+                // A prop: the circle in its box, faded with the box when it
+                // is behind cover.
+                const float r  = 0.5f * std::min(width, h2f);
+                const float rt = std::max(1.f, g_visXThick);
+                DrawRing(Vector2{cx, head.y + h2f * 0.5f}, std::max(0.f, r - rt), r, 0.f, 360.f, 32, colA);
+            } else if (visDim) {
                 const float x0 = cx - width * 0.5f, x1 = cx + width * 0.5f;
                 const float y0 = head.y,            y1 = head.y + h2f;
                 const Color xc = withA(col, false);
@@ -286,22 +320,42 @@ inline float targetPixelHeight(const EntityData& e, const FMatrix& vp,
     return h > 0.f ? h : 0.f;
 }
 
+// How far ahead of the pose that was read a player is aimed and shot at, in
+// seconds: the time the pose takes to reach the screen and, for a shot that
+// flies, the time it takes to get to them from `from`. The flight is to where
+// they will be, which changes the distance it is timed over, so it is worked
+// out three times, each from where the last put them.
+inline double leadSec(const EntityData& e, const FVector& from) {
+    if (!g_aimPredict) return 0.0;
+    const double late = g_aimLeadMs > 0.f ? (double)g_aimLeadMs * 0.001 : 0.0;
+    if (g_aimShotSpeed <= 0.f) return late;
+    const double speed = (double)g_aimShotSpeed * 100.0;   // world units are cm
+    double fly = 0.0;
+    for (int i = 0; i < 3; i++) {
+        const double t = late + fly;
+        const FVector at(e.origin.X + e.velocity.X * t, e.origin.Y + e.velocity.Y * t,
+                         e.origin.Z + e.velocity.Z * t);
+        fly = at.dist(from) / speed;
+    }
+    return late + fly;
+}
+
 // How far a player has moved since the pose that was read of them. The aim
 // point is pushed forward by the same amount for the same reason, so the trigger
 // and the aim are never testing two different moments.
-inline FVector trigLead(const EntityData& e) {
-    if (!g_aimPredict || g_aimLeadMs <= 0.f) return FVector(0, 0, 0);
-    const double t = (double)g_aimLeadMs * 0.001;
+inline FVector trigLead(const EntityData& e, const FVector& from) {
+    const double t = leadSec(e, from);
     return FVector(e.velocity.X * t, e.velocity.Y * t, e.velocity.Z * t);
 }
 
 // The shot against one player: their own mesh when it has been read and posed
 // this pass, and the tubes when it has not, or when the mesh cannot say which
-// part a vertex belongs to and a part was asked for.
+// part a vertex belongs to and a part was asked for. A prop is not the body the
+// mesh is posed as, so it is shot at as the capsule its box makes.
 inline hit::Result shotTest(const EntityData& e, const hit::Ray& ray, int part,
                             double padPx, const body::Frame* frame, bool& usedMesh) {
-    const FVector lead = trigLead(e);
-    if (frame) {
+    const FVector lead = trigLead(e, ray.o);
+    if (frame && !e.prop) {
         if (const body::Body* b = body::find(*frame, e.id)) {
             const body::RayHit mh = body::rayHit(*b, ray, part, padPx, lead);
             if (mh.applicable) {
@@ -317,9 +371,103 @@ inline hit::Result shotTest(const EntityData& e, const hit::Ray& ray, int part,
     return hit::against(e, ray, part, padPx, (double)g_trigSizeScale, lead);
 }
 
+// The point the aim pulls to on one player, for the part chosen, led by its
+// velocity and on screen in `sp`. False when it is behind the camera.
+inline bool aimPointFor(const EntityData& e, const FMatrix& vp, int sw, int sh,
+                        Vec2& sp, bool& usedSkel) {
+    // The aim point comes from the SKELETON when there is one. The
+    // head bone is measured, not guessed -- readBones finds it
+    // geometrically every frame -- so a headshot aims at that player's
+    // actual head rather than at a fraction of a capsule.
+    FVector aim;
+    usedSkel = false;
+    if (e.prop) {
+        // A prop has no head: what can be hit is the prop, middle first.
+        aim = e.propAt;
+    } else if (e.hasSkeleton) {
+        usedSkel = true;
+        const double bodyH = e.headWorld.Z - e.feetWorld.Z;
+        if (g_aimBone == 0 && e.hasHeadJoint) {
+            aim = e.headJoint;
+        } else if (g_aimBone == 0 && e.eyeHeight > 0.f) {
+            // no rig this frame: the game's own eye height, exact per
+            // pawn and correct per class, on the body axis
+            aim = e.origin;
+            aim.Z += (double)e.eyeHeight;
+        } else if (e.capsuleHalf > 20.f) {
+            const double half = (double)e.capsuleHalf;
+            const double feetZ = e.origin.Z - half, fullH = half * 2.0;
+            const double t = (g_aimBone == 0) ? (double)kHeadCapsuleT
+                           : (g_aimBone == 1) ? 0.78
+                           : (g_aimBone == 2) ? 0.55 : 0.25;
+            aim = e.origin;
+            aim.Z = feetZ + fullH * t;
+        } else if (g_aimBone == 0) {
+            aim = e.headWorld;
+            aim.Z += bodyH * (double)g_aimHeadLift;
+        } else {
+            double t = (g_aimBone == 1) ? 0.78     // chest
+                     : (g_aimBone == 2) ? 0.55     // body
+                                        : 0.25;    // legs
+            aim = FVector(e.feetWorld.X + (e.headWorld.X - e.feetWorld.X) * t,
+                          e.feetWorld.Y + (e.headWorld.Y - e.feetWorld.Y) * t,
+                          e.feetWorld.Z + (e.headWorld.Z - e.feetWorld.Z) * t);
+        }
+    } else {
+        double half = (e.capsuleHalf > 20.f) ? (double)e.capsuleHalf : 90.0;
+        aim = e.origin;
+        aim.Z += (g_aimBone == 0) ? half * 0.95
+               : (g_aimBone == 1) ? half * 0.45
+               : (g_aimBone == 2) ? 0.0
+                                  : -half * 0.60;
+    }
+
+    // Which body part this frame's aim point actually came from. The
+    // sources are not interchangeable: the rig's joint, the game's eye
+    // height and a fraction of the capsule are three different places
+    // on a player, tens of pixels apart. When the rig fails to resolve
+    // for a frame the point falls to the next source and back again,
+    // and the aim chases it both ways.
+    const int aimRank = usedSkel && (g_aimBone != 0 || e.hasHeadJoint) ? 0
+                      : (g_aimBone == 0 && e.eyeHeight > 0.f)          ? 1
+                                                                       : 2;
+    {
+        // Kept as an offset from the player, so it travels with them
+        // while it stands in for a source that is briefly missing.
+        struct Held { FVector off; double t; int rank; };
+        static std::map<uintptr_t, Held> s_hold;
+        const double nowSec = nowMs() / 1000.0;
+        if (e.id) {
+            auto it = s_hold.find(e.id);
+            const bool stale = (it == s_hold.end()) || (nowSec - it->second.t > 0.25);
+            if (stale || aimRank <= it->second.rank)
+                s_hold[e.id] = Held{aim - e.origin, nowSec, aimRank};
+            else
+                aim = e.origin + it->second.off;
+            if (s_hold.size() > 256) s_hold.clear();
+        }
+    }
+
+    // LEAD. Cancels the constant trail described at g_aimPredict: the
+    // aim point is where the target was, so push it forward by the
+    // measured velocity over the latency, and over the shot's flight when
+    // it has one. Applies to the trigger too, since the trigger tests this
+    // same projected point.
+    {
+        const double lead = leadSec(e, FVector(vp.m[3][0], vp.m[3][1], vp.m[3][2]));
+        aim.X += e.velocity.X * lead;
+        aim.Y += e.velocity.Y * lead;
+        aim.Z += e.velocity.Z * lead;
+    }
+
+    return worldToScreen(vp, aim, sp, sw, sh);
+}
+
 // Click state machine, called every frame with wantFire = "on target now".
 // Handles delay-before-shot, click hold duration, and a cooldown between shots,
 // and always releases a held click when the target is lost or trigger released.
+// The button is the one rapid fire clicks too, so it goes through fire::Button:
+// a press is only its own to release, and one refused is simply not made.
 inline void triggerUpdate(bool active, bool wantFire) {
     using clock = std::chrono::steady_clock;
     static auto lastShot    = clock::now() - std::chrono::hours(1);
@@ -336,13 +484,17 @@ inline void triggerUpdate(bool active, bool wantFire) {
 
     // release a held click once the hold duration is up
     if (clicking && ms(now - clickStart) >= g_trigHoldMs) {
-        g_vmouse.press(false); clicking = false; lastShot = now;
+        fire::g_button.up(fire::Button::kTrigger, fire::seconds());
+        clicking = false; lastShot = now;
     }
 
     // ARM DELAY: time since the button was first held. Until it elapses the
     // triggerbot is not armed, so ADS'ing does not insta-fire.
     if (active) { if (heldSince == clock::time_point{}) heldSince = now; }
-    else        { heldSince = clock::time_point{}; if (clicking) { g_vmouse.press(false); clicking = false; } }
+    else {
+        heldSince = clock::time_point{};
+        if (clicking) { fire::g_button.up(fire::Button::kTrigger, fire::seconds()); clicking = false; }
+    }
     const bool armed = active && ms(now - heldSince) >= g_trigActivateMs;
 
     // ON-TARGET tracking with a GRACE window. A single-frame projection dropout
@@ -364,8 +516,9 @@ inline void triggerUpdate(bool active, bool wantFire) {
     const bool ready = streakStart != clock::time_point{} && onFrames >= 2
                        && ms(now - streakStart) >= g_trigDelayMs;
     if (!clicking && armed && ready && wantFire
-        && ms(now - lastShot) >= g_trigCooldownMs) {
-        g_vmouse.press(true); clicking = true; clickStart = now;
+        && ms(now - lastShot) >= g_trigCooldownMs
+        && fire::g_button.down(fire::Button::kTrigger)) {
+        clicking = true; clickStart = now;
     }
 }
 
@@ -417,6 +570,9 @@ inline void renderFrame(const Font& font)
                 const EntityData& e = g_entities[i];
                 Color c;
                 if (!espColour(e, c)) continue;
+                // A prop is not the body the mesh would pose; its box shows it,
+                // unless it is to be drawn as the player it is.
+                if (e.prop && !g_espPropSkeleton) continue;
                 const body::Body* b = frame ? body::find(*frame, e.id) : nullptr;
                 if (b) items.push_back({ b, nullptr, c });
                 else if (e.rig && e.rigCount > 1) { items.push_back({ nullptr, &e, c }); tubes++; }
@@ -461,16 +617,76 @@ inline void renderFrame(const Font& font)
         }
     }
 
-    // aim assist
+    // Wait when the target goes behind cover. Aiming at visible players only,
+    // the one the aim is pulling onto drops out of the running the moment they
+    // step out of sight, and the aim would swing onto whoever is next. Instead
+    // it holds still for the wait: they may come straight back out, and if they
+    // do it carries on with them. Still out of sight when the wait runs out,
+    // the next target is free to be taken, and that player is not waited on
+    // again until they have been seen. Only a target taken during this press
+    // of the button is waited on.
+    static uintptr_t s_lostId = 0, s_lostDone = 0;
+    static std::chrono::steady_clock::time_point s_lostAt{};
+    static bool s_lostArmed = false;
+    bool holdForLost = false;
+    if (!g_aimLostWait || !g_aimHeld || !g_visHave || !g_aimVisibleOnly || g_aimKillPaused) {
+        s_lostId = 0; s_lostDone = 0;
+        if (!g_aimHeld) s_lostArmed = false;
+    } else if (s_lostArmed) {
+        std::lock_guard<std::mutex> lk(g_entityMtx);
+        auto find = [&](uintptr_t id) -> const EntityData* {
+            if (!id) return nullptr;
+            for (int i = 0; i < g_entityCount; i++)
+                if (g_entities[i].valid && g_entities[i].id == id && !g_entities[i].isSpectator) return &g_entities[i];
+            return nullptr;
+        };
+        const auto now = std::chrono::steady_clock::now();
+        if (const EntityData* d = find(s_lostDone); !d || d->visible) s_lostDone = 0;
+        if (s_lostId) {
+            const EntityData* e = find(s_lostId);
+            if (!e || e->visible) s_lostId = 0;              // gone, or back in sight
+            else if (std::chrono::duration_cast<std::chrono::milliseconds>(now - s_lostAt).count() < g_aimLostWaitMs)
+                holdForLost = true;
+            else { s_lostDone = s_lostId; s_lostId = 0; }    // waited long enough: free to move on
+        } else if (g_aimLockedId && g_aimLockedId != s_lostDone) {
+            const EntityData* e = find(g_aimLockedId);
+            if (e && !e->visible) {
+                s_lostId = g_aimLockedId;
+                s_lostAt = now;
+                holdForLost = g_aimLostWaitMs > 0;
+            }
+        }
+    }
+    g_aimLostWaiting = holdForLost;
+
+    // aim assist. Kept to the main weapon, anything else in the hand lets go
+    // the way a button let up does, but without counting as one: taking the
+    // gun back out under a held button is not a fresh press, so it neither
+    // ends a pause after a kill nor re-arms a quick scope.
     const bool aimActive  = g_aimEnabled  && g_aimHeld && !g_aimSuppressed
-                          && !g_aimKillPaused && !holdForKill;
-    const bool trigActive = g_trigEnabled && g_trigHeld;
+                          && !g_aimKillPaused && !holdForKill && !holdForLost
+                          && fire::lets((fire::Hand)g_aimHand);
+    // While rapid fire has its button the gun is already firing as fast as it
+    // is let, so the triggerbot stands down rather than click across it.
+    const bool trigActive = g_trigEnabled && g_trigHeld
+                          && !fire::g_rapidOn.load(std::memory_order_relaxed);
     bool trigWantFire = false;
 
     // Targets inside this ring are the ones the aim will take.
     if (g_aimShowFov && g_aimEnabled)
         DrawCircleLinesV(Vector2{sw * 0.5f, sh * 0.5f}, g_aimFovPx,
                          rgba(255, 255, 255, g_espAlpha / 2));
+
+    static hit::Hold s_zone;
+    // The hand on the pull: see hand.hpp. Kept per target, so a new target, or
+    // the aim taken up again, is a new reach and a new shake.
+    static hand::Noise s_noise;
+    static hand::Reach s_reach;
+    static uintptr_t   s_handId = 0;
+    // The arc's side, when it is left to chance: picked as a pull starts, on a
+    // new target or coming back onto one, and kept for that pull, since a side
+    // changed part way is a wobble, not an arc.
+    static bool s_arcAbove = true, s_wasPulling = false;
 
     if ((aimActive || trigActive) && g_vmouse.ready()) {
         std::lock_guard<std::mutex> lk(g_entityMtx);
@@ -503,12 +719,40 @@ inline void renderFrame(const Font& font)
         const std::shared_ptr<const body::Frame> shotFrame =
             (trigActive && g_trigMesh) ? body::current() : nullptr;
         bool trigMeshUsed = false;
+        // A whole part rather than a point on it. The whole body has no one
+        // point to aim at, so it is always aimed at whole.
+        const bool aimZone  = g_aimBone == 4 || g_aimZone;
+        const int  zonePart = (g_aimBone == 4 && !g_aimLegs)     ? (int)hit::pUpper
+                            : (g_aimBone >= 0 && g_aimBone <= 4) ? g_aimBone
+                                                                 : (int)hit::pAll;
+        // The trigger's own tubes at the trigger's own size, so the aim lets go
+        // where the trigger fires. On pixels alone the trigger has no size to
+        // lend, and the tubes are taken as they are.
+        const double zoneScale = g_trigSizeScale > 0.05f ? (double)g_trigSizeScale : 1.0;
+        const hit::Ray aimRay = !aimZone   ? hit::Ray{}
+                              : trigRay.ok ? trigRay
+                                           : hit::rayThrough(vp, cx, cy, sw, sh);
         float stickyScore = 1e30f;          // the held target's score, if alive
         int   stickyIdx = -1;               // and where it sits in this frame's list
+        // How the held target would be aimed at, kept for when it is held on
+        // to rather than picked: the same part, led as far, the same way in.
+        float stickyX = 0.f, stickyY = 0.f, stickyDist = 0.f;
+        Vec2  stickyPt{};
+        bool  stickySkel = false, stickyInside = false, stickyDeep = false;
         int   considered = 0, skelCnt = 0, noSkelCnt = 0;
         bool  lockSkel = false;
+        bool  lockInside = false, lockDeep = false;
         Vec2  lockPt{};
         float lockDist = 0.f;
+        // Health left is weighed against the most any enemy here can have, so
+        // a light at full health still counts as closer to a kill than a heavy.
+        double hpMost = 0.0;
+        if (g_aimWeakBias > 0.f)
+            for (int i = 0; i < g_entityCount; i++) {
+                const EntityData& e = g_entities[i];
+                if (e.valid && !e.isSelf && !e.isTeammate && !e.isSpectator)
+                    hpMost = std::max(hpMost, std::max(e.maxHealth, e.health));
+            }
 
         for (int i = 0; i < g_entityCount; i++) {
             const EntityData& e = g_entities[i];
@@ -531,91 +775,23 @@ inline void renderFrame(const Font& font)
                 }
             }
 
-            // The aim point comes from the SKELETON when there is one. The
-            // head bone is measured, not guessed -- readBones finds it
-            // geometrically every frame -- so a headshot aims at that player's
-            // actual head rather than at a fraction of a capsule.
-            FVector aim;
-            bool    usedSkel = false;
-            if (e.hasSkeleton) {
-                usedSkel = true;
-                const double bodyH = e.headWorld.Z - e.feetWorld.Z;
-                if (g_aimBone == 0 && e.hasHeadJoint) {
-                    aim = e.headJoint;
-                } else if (g_aimBone == 0 && e.eyeHeight > 0.f) {
-                    // no rig this frame: the game's own eye height, exact per
-                    // pawn and correct per class, on the body axis
-                    aim = e.origin;
-                    aim.Z += (double)e.eyeHeight;
-                } else if (e.capsuleHalf > 20.f) {
-                    const double half = (double)e.capsuleHalf;
-                    const double feetZ = e.origin.Z - half, fullH = half * 2.0;
-                    const double t = (g_aimBone == 0) ? (double)kHeadCapsuleT
-                                   : (g_aimBone == 1) ? 0.78
-                                   : (g_aimBone == 2) ? 0.55 : 0.25;
-                    aim = e.origin;
-                    aim.Z = feetZ + fullH * t;
-                } else if (g_aimBone == 0) {
-                    aim = e.headWorld;
-                    aim.Z += bodyH * (double)g_aimHeadLift;
-                } else {
-                    double t = (g_aimBone == 1) ? 0.78     // chest
-                             : (g_aimBone == 2) ? 0.55     // body
-                                                : 0.25;    // legs
-                    aim = FVector(e.feetWorld.X + (e.headWorld.X - e.feetWorld.X) * t,
-                                  e.feetWorld.Y + (e.headWorld.Y - e.feetWorld.Y) * t,
-                                  e.feetWorld.Z + (e.headWorld.Z - e.feetWorld.Z) * t);
-                }
-            } else {
-                double half = (e.capsuleHalf > 20.f) ? (double)e.capsuleHalf : 90.0;
-                aim = e.origin;
-                aim.Z += (g_aimBone == 0) ? half * 0.95
-                       : (g_aimBone == 1) ? half * 0.45
-                       : (g_aimBone == 2) ? 0.0
-                                          : -half * 0.60;
+            // Where the aim would take the crosshair on this player, and how
+            // far off that is now: a point on them, or for a whole part the
+            // nearest way into it, with nothing left to cover once on it.
+            Vec2      sp;
+            bool      usedSkel = false;
+            hit::Zone zn;
+            if (aimZone) {
+                zn = hit::zone(e, vp, sw, sh, aimRay, zonePart, zoneScale,
+                               (double)g_aimZoneDepth, trigLead(e, aimRay.o));
+                if (!zn.ok) continue;                        // behind camera
+                sp = Vec2{ zn.x, zn.y };
+                usedSkel = e.rig && e.rigCount > 1;
+            } else if (!aimPointFor(e, vp, sw, sh, sp, usedSkel)) {
+                continue;                                    // behind camera
             }
-
-            // Which body part this frame's aim point actually came from. The
-            // sources are not interchangeable: the rig's joint, the game's eye
-            // height and a fraction of the capsule are three different places
-            // on a player, tens of pixels apart. When the rig fails to resolve
-            // for a frame the point falls to the next source and back again,
-            // and the aim chases it both ways.
-            const int aimRank = usedSkel && (g_aimBone != 0 || e.hasHeadJoint) ? 0
-                              : (g_aimBone == 0 && e.eyeHeight > 0.f)          ? 1
-                                                                               : 2;
-            {
-                // Kept as an offset from the player, so it travels with them
-                // while it stands in for a source that is briefly missing.
-                struct Held { FVector off; double t; int rank; };
-                static std::map<uintptr_t, Held> s_hold;
-                const double nowSec = nowMs() / 1000.0;
-                if (e.id) {
-                    auto it = s_hold.find(e.id);
-                    const bool stale = (it == s_hold.end()) || (nowSec - it->second.t > 0.25);
-                    if (stale || aimRank <= it->second.rank)
-                        s_hold[e.id] = Held{aim - e.origin, nowSec, aimRank};
-                    else
-                        aim = e.origin + it->second.off;
-                    if (s_hold.size() > 256) s_hold.clear();
-                }
-            }
-
-            // LEAD. Cancels the constant trail described at g_aimPredict: the
-            // aim point is where the target was, so push it forward by the
-            // measured velocity over the latency. Applies to the trigger too,
-            // since the trigger tests this same projected point.
-            if (g_aimPredict && g_aimLeadMs > 0.f) {
-                const double lead = (double)g_aimLeadMs * 0.001;
-                aim.X += e.velocity.X * lead;
-                aim.Y += e.velocity.Y * lead;
-                aim.Z += e.velocity.Z * lead;
-            }
-
-            Vec2 sp;
-            if (!worldToScreen(vp, aim, sp, sw, sh)) continue;    // behind camera
             const float dx = sp.x - cx, dy = sp.y - cy;
-            const float pix = std::sqrt(dx * dx + dy * dy);
+            const float pix = aimZone ? (float)zn.gapPx : std::sqrt(dx * dx + dy * dy);
 
             float fovLimit = g_aimFovPx;
             if (g_aimDistFov) {
@@ -631,34 +807,38 @@ inline void renderFrame(const Font& font)
                               ? (e.distance / g_aimMaxDist) : 0.f;
             const float bias  = (g_aimTargetBias < 0.f) ? 0.f
                               : (g_aimTargetBias > 1.f) ? 1.f : g_aimTargetBias;
-            const float score = bias * nPix + (1.0f - bias) * nDist;
+            // Health not read counts as full: an unknown is no reason to pick them.
+            const float nHp = (hpMost > 0.0 && e.health > 0.0)
+                            ? (float)std::min(1.0, e.health / hpMost) : 1.f;
+            const float score = bias * nPix + (1.0f - bias) * nDist
+                              + std::max(0.f, g_aimWeakBias) * nHp;
 
             if (g_aimSticky && e.id && e.id == g_aimLockedId) {
                 stickyScore = score;
                 stickyIdx = i;
+                stickyX = dx; stickyY = dy; stickyPt = sp; stickyDist = e.distance;
+                stickySkel = usedSkel; stickyInside = zn.inside; stickyDeep = zn.deep;
             }
 
             if (score < bestScore) {
                 bestScore = score; bestX = dx; bestY = dy; found = true;
                 bestIdx = i;
                 lockSkel = usedSkel; lockPt = sp; lockDist = e.distance;
+                lockInside = zn.inside; lockDeep = zn.deep;
             }
         }
 
         if (g_aimSticky && stickyIdx >= 0 && stickyScore < 1e29f
             && bestIdx != stickyIdx
             && bestScore * g_aimStickiness > stickyScore) {
-            const EntityData& held = g_entities[stickyIdx];
-            Vec2 hp;
-            FVector ha = held.hasHeadJoint ? held.headJoint : held.origin;
-            if (worldToScreen(vp, ha, hp, sw, sh)) {
-                bestX = hp.x - cx; bestY = hp.y - cy;
-                bestIdx = stickyIdx; lockPt = hp; lockDist = held.distance;
-            }
+            bestX = stickyX; bestY = stickyY; bestIdx = stickyIdx;
+            lockPt = stickyPt; lockDist = stickyDist; lockSkel = stickySkel;
+            lockInside = stickyInside; lockDeep = stickyDeep;
         }
         g_aimLockedIdx = found ? bestIdx : -1;
         g_aimLockedId  = found ? g_entities[bestIdx].id : 0;
         if (aimActive && g_aimKillPause) s_lockId = g_aimLockedId;
+        if (aimActive && found) s_lostArmed = true;
         g_aimTargetCnt = considered;
         g_aimSkelCnt   = skelCnt;
         g_aimNoSkelCnt = noSkelCnt;
@@ -667,8 +847,57 @@ inline void renderFrame(const Font& font)
         g_aimLockPt    = lockPt;
         g_aimLockDist  = found ? lockDist : 0.f;
 
-        if (found && aimActive) {
-            float pullX = bestX, pullY = bestY;
+        // On a whole part the pull goes by hit::Hold: none while on it, back
+        // in by the shortest way once off.
+        bool pull = true;
+        if (aimZone && found && aimActive)
+            pull = s_zone.step(g_entities[bestIdx].id, lockInside, lockDeep);
+        else
+            s_zone.reset();
+        g_aimInside = found && aimActive && !pull;
+        // Between rapid fire's shots the aim can be asked to let go, so that
+        // the kick is the hand's to ride. Only the pull stops: the target is
+        // still followed, so it is the same one the aim comes back to.
+        const bool rest = fire::g_aimRest.load(std::memory_order_relaxed);
+        // Taken up again from rest, not at the speed it was going when it let go.
+        if (!pull || rest) g_aimInertiaAccX = g_aimInertiaAccY = 0.f;
+
+        const uintptr_t handId = (found && aimActive) ? g_entities[bestIdx].id : 0;
+        const bool pulling = found && aimActive && pull;
+        if (pulling && (!s_wasPulling || handId != s_handId)) s_arcAbove = hand::rng()() & 1;
+        s_wasPulling = pulling;
+        if (handId != s_handId) {
+            s_handId = handId;
+            s_noise.reset(hand::rng());
+            if (handId && g_aimReach) s_reach.begin(hand::rng(), bestX, bestY);
+            else s_reach.stop();
+        }
+        // On a whole part, being on it is where any reach was going.
+        if (!pull || !g_aimReach) s_reach.stop();
+
+        if (found && aimActive && pull && !rest) {
+            // The point the pull goes to, moved by the hand: the reach for the
+            // first fraction of a second on a target, the wander and the shake
+            // throughout. Degrees become pixels at the middle of the view,
+            // where every pull here is measured.
+            const double dt = (double)GetFrameTime();
+            const hit::Ray mid = trigRay.ok ? trigRay : hit::rayThrough(vp, cx, cy, sw, sh);
+            const double pxPerDeg = mid.ok ? hand::kPi / 180.0 / mid.pxAt1 : 0.0;
+            const double togoDeg = pxPerDeg > 0.0 ? std::hypot(bestX, bestY) / pxPerDeg : 0.0;
+            const bool   noise = g_aimNoise && pxPerDeg > 0.0;
+            const double amt = std::max(0.f, g_aimNoiseAmt) * pxPerDeg;
+            float aimX = bestX, aimY = bestY;
+            if (s_reach.on) {
+                double ox = 0.0, oy = 0.0;
+                s_reach.step(dt, bestX, bestY, ox, oy);
+                aimX += (float)ox; aimY += (float)oy;
+            }
+            if (noise) {
+                double nx = 0.0, ny = 0.0;
+                s_noise.step(hand::rng(), dt, togoDeg, nx, ny);
+                aimX += (float)(nx * amt); aimY += (float)(ny * amt);
+            }
+            float pullX = aimX, pullY = aimY;
 
             // CURVED PULL, applied before smoothing so it shapes the path while
             // smoothing still governs the rate. Rotating part of the delta into
@@ -684,14 +913,39 @@ inline void renderFrame(const Font& font)
                 const float ccy = std::max(0.10f, jit(g_aimCurveY, g_aimCurveJitter));
                 // Sign follows the direction of travel, so the arc bends the same
                 // way whichever side the target is on, and flips with "above".
-                const float sgn = (g_aimCurveAbove ? -1.f : 1.f)
+                const bool above = g_aimCurveRandom ? s_arcAbove : g_aimCurveAbove;
+                const float sgn = (above ? -1.f : 1.f)
                                 * ((bestX >= 0.f) ? 1.f : -1.f);
-                pullY = bestY + sgn * (bestX / ccx);
-                pullX = bestX + sgn * (bestY / ccy);
+                pullY = aimY + sgn * (aimX / ccx);
+                pullX = aimX + sgn * (aimY / ccy);
+            }
+
+            // A moving body goes on moving while it is pulled toward, and an
+            // eased pull covers only a share of the way each frame, so on its
+            // own it trails a body by its speed times the smoothing: across the
+            // view at 15 m that is wider than a chest, and the pull would never
+            // get back on. So on a whole part the pull also turns the view at
+            // the speed the body is crossing it, for its own movement and yours.
+            float carryX = 0.f, carryY = 0.f;
+            if (aimZone) {
+                const EntityData& t = g_entities[bestIdx];
+                FVector v = t.velocity;
+                for (int i = 0; i < g_entityCount; i++)
+                    if (g_entities[i].valid && g_entities[i].isSelf) {
+                        v = v - g_entities[i].velocity;
+                        break;
+                    }
+                const double dt = std::clamp((double)GetFrameTime(), 0.001, 0.05);
+                if (!hit::crossing(vp, sw, sh, t.origin, v, dt, carryX, carryY))
+                    carryX = carryY = 0.f;
             }
 
             const float s = g_aimSmooth < 1.f ? 1.f : g_aimSmooth;
-            const float mx = pullX / s, my = pullY / s;
+            float mx = pullX / s + carryX, my = pullY / s + carryY;
+            if (noise) {
+                mx += (float)(s_noise.push(hand::rng(), togoDeg) * amt);
+                my += (float)(s_noise.push(hand::rng(), togoDeg) * amt);
+            }
             if (g_aimSmoothMode == 1) {
                 const float in = (g_aimInertia < 0.f) ? 0.f
                                : (g_aimInertia > 1.f) ? 1.f : g_aimInertia;
@@ -711,10 +965,8 @@ inline void renderFrame(const Font& font)
             // that player and that part. Anyone who walks between the two is not
             // what the user asked for.
             const EntityData& t = g_entities[g_aimLockedIdx];
-            const int part = (g_aimBone >= 0 && g_aimBone <= 3) ? g_aimBone
-                                                                : (int)hit::pAll;
             trigMeshUsed = false;      // only the locked player's test counts here
-            const hit::Result hr = shotTest(t, trigRay, part, trigPad,
+            const hit::Result hr = shotTest(t, trigRay, zonePart, trigPad,
                                             shotFrame.get(), trigMeshUsed);
             trigWantFire = hr.hit;
             g_trigOnTargetTol = (float)trigPad;
@@ -731,7 +983,11 @@ inline void renderFrame(const Font& font)
         g_trigUsedMesh = trigMeshUsed;
     }
 
-    else { g_aimInertiaAccX = g_aimInertiaAccY = 0.f; g_aimLockedIdx = -1; }
+    else {
+        g_aimInertiaAccX = g_aimInertiaAccY = 0.f; g_aimLockedIdx = -1;
+        s_zone.reset(); g_aimInside = false;
+        s_handId = 0; s_reach.stop(); s_wasPulling = false;
+    }
 
     // fire (or release) the shot; runs every frame so a held click always ends
     triggerUpdate(trigActive, trigWantFire);
