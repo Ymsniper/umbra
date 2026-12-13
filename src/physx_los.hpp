@@ -746,6 +746,12 @@ inline uintptr_t resolveQueryObject(const Mem& mem, uintptr_t world) {
     return q;
 }
 
+// What the last refresh raycast against: the scene's query object and the
+// shapes in each pruner. vis.log carries it every second, so a match log says
+// which scene a verdict came from and how much of the level it held.
+inline std::atomic<uintptr_t> g_physxQuery{0};
+inline std::atomic<uint32_t>  g_physxShapes[2]{};
+
 inline void refreshFrame(const Mem& mem, WorkerFrame& wf, uintptr_t world) {
     const uint64_t now = nowMs();
     if (wf.world == world && (now - wf.tick) < (uint64_t)kTreeHoldMs) return;
@@ -767,8 +773,10 @@ inline void refreshFrame(const Mem& mem, WorkerFrame& wf, uintptr_t world) {
                 }
             }
         }
+        g_physxShapes[p].store(snap.count, std::memory_order_relaxed);
         wf.pruners[p] = std::move(snap);
     }
+    g_physxQuery.store(query, std::memory_order_relaxed);
 }
 
 inline bool testShapeHit(const Mem& mem, WorkerFrame& wf, uintptr_t shape, uintptr_t actor,

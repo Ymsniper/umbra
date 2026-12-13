@@ -137,6 +137,15 @@ struct RuntimeOffsets {
     // ---- squad / team, through the component on the pawn ------------------
     uintptr_t ADiscoveryCharacter_Squad   = 0x0;   // USquadComponent*
     uintptr_t Squad_Index                 = 0x0;   // int32
+    // ---- the colour the game gives each squad, as seen from ours ------------
+    // The squad actor's state object, held directly or as the first element of
+    // a TArray (StateInArray 1). On it, a TArray of {squad actor, ..., colour
+    // index}: our squad's lists every other squad once, by the match colour.
+    uintptr_t SquadActor_State            = 0x0;
+    uintptr_t SquadActor_StateInArray     = 0x0;   // 0 or 1, not an offset
+    uintptr_t SquadState_ColorRep         = 0x0;
+    uintptr_t SquadColorRep_Stride        = 0x0;
+    uintptr_t SquadColorRep_IndexOff      = 0x0;   // a byte
 
     // ---- the render data of a mesh, for drawing an outline -----------------
     uintptr_t SkeletalMesh_RenderData     = 0x0;
@@ -306,6 +315,11 @@ inline std::map<std::string, uintptr_t*> offsetFields(RuntimeOffsets& o) {
         {"Health_B",                     &o.Health_B},
         {"ADiscoveryCharacter_Squad",    &o.ADiscoveryCharacter_Squad},
         {"Squad_Index",                  &o.Squad_Index},
+        {"SquadActor_State",             &o.SquadActor_State},
+        {"SquadActor_StateInArray",      &o.SquadActor_StateInArray},
+        {"SquadState_ColorRep",          &o.SquadState_ColorRep},
+        {"SquadColorRep_Stride",         &o.SquadColorRep_Stride},
+        {"SquadColorRep_IndexOff",       &o.SquadColorRep_IndexOff},
     };
 }
 
@@ -410,6 +424,12 @@ inline bool offsetsSane() {
         printf("[offsets] off: squads, so squadmates are drawn and aimed at like "
                "anyone else (no APlayerState_Squad, and no ADiscoveryCharacter_Squad "
                "with Squad_Index)\n");
+    if (g_off.APlayerState_Squad)
+        feature("the game's own squad colours, so squads are numbered by order instead",
+                {{"SquadActor_State", g_off.SquadActor_State},
+                 {"SquadState_ColorRep", g_off.SquadState_ColorRep},
+                 {"SquadColorRep_Stride", g_off.SquadColorRep_Stride},
+                 {"SquadColorRep_IndexOff", g_off.SquadColorRep_IndexOff}});
     feature("health bars, skipping the dead and spotting spectators by missing health",
             {{"ADiscoveryCharacter_Health", g_off.ADiscoveryCharacter_Health},
              {"Health_A", g_off.Health_A}, {"Health_B", g_off.Health_B}});

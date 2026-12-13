@@ -28,15 +28,22 @@ inline Color neon(Color c, float strength = 0.45f) {
     return rgba(up(c.r), up(c.g), up(c.b), c.a);
 }
 
+// A squad's index meaning our own squad, which the game draws in its ally
+// colour whatever number the squad has.
+constexpr int kSquadAlly = 1000;
+
+// The game's match colours as sRGB, by the index our squad's list gives each
+// other squad, so a squad here is the colour it is in the game.
 inline Color squadColor(int squadIdx, bool isSelf) {
     if (isSelf) return rgba(0, 255, 120);
+    if (squadIdx == kSquadAlly) return rgba(0, 151, 207);
     static const Color palette[] = {
-        rgba(255, 60,  60),
-        rgba(60,  140, 255),
-        rgba(255, 200, 0),
-        rgba(200, 60,  255),
-        rgba(0,   220, 220),
-        rgba(255, 130, 0),
+        rgba(255, 126, 0),    // orange
+        rgba(255, 52,  181),  // pink
+        rgba(151, 71,  255),  // purple
+        rgba(247, 92,  99),   // salmon
+        rgba(69,  54,  124),  // indigo
+        rgba(187, 204, 63),   // lime
     };
     if (squadIdx < 0) return rgba(200, 200, 200);
     return palette[squadIdx % 6];

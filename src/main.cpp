@@ -33,7 +33,7 @@ int sonarMain(SharedState* sh);
 static void sigHandler(int) { g_running = false; }
 
 // Config
-static constexpr const char*    kUmbraVersion = "1.7.0";
+static constexpr const char*    kUmbraVersion = "1.7.1";
 // The game's executable has shipped under both of these names. Whichever one
 // the running game maps is the one whose encrypted decoy image has to be told
 // apart from the real one.

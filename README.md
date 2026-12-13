@@ -197,8 +197,11 @@ previous contents are kept once as `settings.cfg.bak`.
 ### ESP
 <img width="872" height="539" alt="esp" src="https://github.com/user-attachments/assets/b46d1fd6-cf1a-4f23-967e-d86d5dbbebd7" />
 
-Boxes, skeletons, names, health bars, distance and snaplines. Squad colours
-distinguish teams, and a master opacity slider governs everything drawn.
+Boxes, skeletons, names, health bars, distance and snaplines. Squads are drawn
+in the colours the game gives them: your squad in its ally blue, every other
+squad in the match colour it has as seen from your squad. Until `offsets.cfg`
+has the squad colour keys, squads are told apart by their order instead. A
+master opacity slider governs everything drawn.
 
 The skeleton is composed from the mesh's own bone hierarchy, so it follows the
 animation rather than approximating from a capsule.

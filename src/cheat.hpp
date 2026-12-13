@@ -14,6 +14,8 @@
 #include "gobjects_direct.hpp"
 #include "drawn.hpp"
 #include "physx_los.hpp"
+#include "colors.hpp"
+#include "squads.hpp"
 #include <cstdarg>
 #include <cstdio>
 #include <sys/stat.h>
@@ -1690,6 +1692,45 @@ inline void readerThread(uintptr_t UWorld2f) {
                 }
         }
 
+        // The game's own colour for every other squad, off our squad's list.
+        // It is fixed for a match, so it is read every two seconds, and begun
+        // again with a new game state or a new squad of ours.
+        static std::map<uintptr_t, int> s_squadColour;
+        static uintptr_t s_colourGs = 0, s_colourOf = 0;
+        static auto s_colourAt = std::chrono::steady_clock::time_point{};
+        // Said in vis.log each time it changes, so a match log tells colours
+        // taken from the game apart from squads only numbered by order.
+        static int s_colourSaid = -1;
+        if (s_colourGs != gameState || s_colourOf != localSquad) {
+            s_squadColour.clear();
+            s_colourGs = gameState; s_colourOf = localSquad;
+            s_colourAt = std::chrono::steady_clock::time_point{};
+            s_colourSaid = -1;
+        }
+        if (squadByState && localSquad && g_off.SquadActor_State && g_off.SquadState_ColorRep
+            && g_off.SquadColorRep_Stride && g_off.SquadColorRep_IndexOff
+            && std::chrono::steady_clock::now() - s_colourAt >= std::chrono::seconds(2)) {
+            s_colourAt = std::chrono::steady_clock::now();
+            s_squadColour = squadColours(mem, localSquad, psArr);
+            if ((int)s_squadColour.size() != s_colourSaid) {
+                s_colourSaid = (int)s_squadColour.size();
+                if (s_squadColour.empty())
+                    g_visLog.say("squad colours: our squad's list (squad 0x%lx) does not read as one, "
+                                 "so squads are numbered by order", (unsigned long)localSquad);
+                else {
+                    std::string which;
+                    char one[48];
+                    for (const auto& [sq, idx] : s_squadColour) {
+                        snprintf(one, sizeof one, "%s0x%lx=%d", which.empty() ? "" : " ",
+                                 (unsigned long)sq, idx);
+                        which += one;
+                    }
+                    g_visLog.say("squad colours: the game's own, our squad 0x%lx lists %d other squad(s): %s",
+                                 (unsigned long)localSquad, s_colourSaid, which.c_str());
+                }
+            }
+        }
+
         // The spectator flag hides whoever has it set, so a byte that is not
         // the flag hides players, and a byte every player shares hides all of
         // them. A match cannot have every player with a pawn spectating, and
@@ -1836,15 +1877,19 @@ inline void readerThread(uintptr_t UWorld2f) {
             noHealth[count] = !hasHealth;
 
             // Squad. Who is a squadmate comes from the squad actor, which needs no
-            // number to be right. The colour needs the game's own number for the
-            // squad, its place in the game state's squad list, which the pawn's
-            // squad component holds: the palette follows that order, so a squad
-            // is drawn in the colour the game gives it. Numbering squads in the
-            // order they are first met is only the fallback, and it is arbitrary.
+            // number to be right. The colour is the game's own: ours is the ally
+            // colour and every other squad has the index our squad's list gives
+            // it. Without that list, a squad is numbered by its place in the
+            // game state's list, as the pawn's squad component holds it, or else
+            // in the order it is first met; both are only orders, not colours.
             if (squadByState) {
                 const uintptr_t sq = mem.readPtr(ps + g_off.APlayerState_Squad);
                 int idx = -1;
-                if (squads) {
+                if (sq && !s_squadColour.empty()) {
+                    if (sq == localSquad) idx = kSquadAlly;
+                    else if (auto c = s_squadColour.find(sq); c != s_squadColour.end()) idx = c->second;
+                }
+                if (idx < 0 && squads) {
                     const uintptr_t sc = mem.readPtr(pawn + g_off.ADiscoveryCharacter_Squad);
                     if (sc && !(sc & 7)) idx = mem.read<int32_t>(sc + g_off.Squad_Index);
                     if (idx < 0 || idx > 63) idx = -1;
@@ -2293,13 +2338,25 @@ inline void readerThread(uintptr_t UWorld2f) {
                     if (ahead > -0.5)
                         snprintf(aheadTxt, sizeof aheadTxt, "%.0f ms ahead%s", ahead * 1000.0,
                                  judge.worldClock() ? ", counting the frames" : "");
+                    char physTxt[96] = "off";
+                    if (g_visPhysX) {
+                        const uintptr_t q = physx_los::g_physxQuery.load(std::memory_order_relaxed);
+                        if (q)
+                            snprintf(physTxt, sizeof physTxt, "query 0x%lx, %u static + %u dynamic shapes",
+                                     (unsigned long)q,
+                                     physx_los::g_physxShapes[0].load(std::memory_order_relaxed),
+                                     physx_los::g_physxShapes[1].load(std::memory_order_relaxed));
+                        else
+                            snprintf(physTxt, sizeof physTxt, "no query object reached");
+                    }
                     g_visLog.say("%snow %.3f, a stamp last seen being written %.0f ms ago; frame %.1f ms, "
                                  "slack %.0f ms (setting %.0f); stamp at %+d%s; world clock %s; "
-                                 "shown %d, hidden %d, out of view %d, of them %d overridden by PhysX",
+                                 "shown %d, hidden %d, out of view %d, of them %d overridden by PhysX; "
+                                 "PhysX %s",
                                  marked ? "MARK (PAGE DOWN): " : "", nowSec, judge.sinceLive() * 1000.0,
                                  frame * 1000.f, tol * 1000.0, g_visTolerance * 1000.f, vis::kOffsets[idx],
                                  judge.decided() ? "" : " (still watching)", aheadTxt, shown, hidden, outOfView,
-                                 g_visPhysXHits);
+                                 g_visPhysXHits, physTxt);
                     for (int k = 0; k < count; k++) {
                         const EntityData& e = tempEnts[k];
                         const vis::Sample& s = e.renderStamps;
