@@ -1,17 +1,33 @@
 #!/usr/bin/env bash
 # Launch Umbra.
 #   ./run.sh              auto-detect the game PID
+#   ./run.sh --overlay-test  test the egui window on Xvfb without a game
 #   ./run.sh 12345        use a specific PID
 #   ./run.sh -q           quiet: a few status lines only, and no update check
 #   ESP_DEBUG=1 ./run.sh  verbose projection/draw logging
+#   UMBRA_NO_MOUSE=1 ./run.sh  render without opening mouse devices or starting input workers
 #
 # Start it whenever you like, including at the menu: it re-resolves its objects
 # when a match starts or ends, so it does not need restarting between rounds.
 set -u
 
-# Resolve the project directory before changing into build/, so the banner and
-# the kernel module are found wherever the project has been moved to.
-HERE="$(cd "$(dirname "$0")" && pwd)"
+HERE="$(cd "$(dirname "$0")" && pwd)" || exit 1
+
+# winit and the X11 input region must agree on physical client pixels.
+# Preserve the compositor's assigned XWayland socket, which need not be :0.
+export WINIT_X11_SCALE_FACTOR=1
+unset WAYLAND_DISPLAY
+if [[ ${1:-} == --overlay-test ]]; then
+    exec "$HERE/overlay/tests/smoke.sh"
+fi
+if [[ -z ${DISPLAY:-} ]]; then
+    printf '[run] No X11 display. Enable XWayland in your Wayland session before launching Umbra.\n' >&2
+    exit 1
+fi
+if [[ ! -x "$HERE/build/TheFinals" ]]; then
+    printf '[run] Missing overlay executable. Run ./build.sh first.\n' >&2
+    exit 1
+fi
 
 QUIET=0
 PID=""
@@ -106,22 +122,40 @@ if [ -z "$PID" ]; then
 fi
 [ -z "${PID:-}" ] && { echo "Game not found. Is it running?"; exit 1; }
 
+# Save only focus diagnostics and the existing gain transitions, in terminal order.
+focus_log=$(mktemp "$HERE/build/umbra-focus-XXXXXXXX.log") || focus_log=/dev/null
+printf '[run] focus log: %s\n' "$focus_log"
+run_overlay() {
+    stdbuf -oL -eL ./TheFinals --pid "$PID" 2>&1 | (
+        trap '' INT
+        exec awk -v log_path="$focus_log" -f "$HERE/overlay/focus.awk"
+    )
+    return "${PIPESTATUS[0]}"
+}
+
 if [ "$QUIET" = 1 ]; then
     # Collapse the ESP's log to a few milestones. stdbuf forces line buffering
     # so lines through the pipe appear promptly; awk prints each milestone once.
     echo "[run] started (pid $PID)"
-    stdbuf -oL -eL ./TheFinals --pid "$PID" 2>&1 | stdbuf -oL awk '
+    run_overlay | stdbuf -oL awk '
         /kernel backend: \/dev\/suite_kmod/ && !km {
             print "[run] kernel memory: functional"; km=1; fflush(); next }
         /kernel injection into the real pointer/ && !ms {
             print "[run] kernel mouse: functional";  ms=1; fflush(); next }
         /PlayerArray\.Num/ && !wk {
             print "[run] working - reading the match"; wk=1; fflush(); next }
-        { next }'
-    exit 0
+        /^Umbra overlay:|^\[settings\] .*failed|^\[settings\] could not save/ { print > "/dev/stderr"; fflush(); next }
+        /^\[loop\] exited/ { print; fflush(); next }
+        { last = $0 }
+        END { if (last ~ /[Ee]rror|[Ff]atal|[Ff]ailed/) print last > "/dev/stderr" }'
+    status=${PIPESTATUS[0]}
+    if (( status != 0 )); then
+        printf '[run] overlay exited with status %d\n' "$status" >&2
+    fi
+    exit "$status"
 fi
 
 echo "[run] PID $PID ($(cat /proc/$PID/comm 2>/dev/null))"
-echo "[run] starting overlay. INSERT = menu, End = quit."
+echo "[run] starting X11 egui overlay. INSERT = menu, End = quit."
 echo "[run] you can start at the menu; it picks up matches on its own."
-./TheFinals --pid "$PID"
+run_overlay

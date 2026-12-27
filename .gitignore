@@ -12,5 +12,17 @@ modules.order
 # The object array, derived per game build by the update tool, is TRACKED:
 # a clone without it silently falls back to sweeping the heap.
 
-# ImGui window positions, written at runtime
-imgui.ini
+# Cargo output for standalone overlay builds
+/overlay/target/
+
+# Per-machine preferences, diagnostics and calibration
+/settings.cfg
+/settings.cfg.bak
+/settings.cfg.new*
+/settings.cfg.bak.new*
+/vis.log
+/vis.log.old
+/rapid.log
+/rapid.log.old
+/abc_profile.bin
+/abc_gain.txt

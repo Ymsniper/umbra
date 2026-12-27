@@ -10,6 +10,7 @@
 #include "structs.hpp"
 #include "global.hpp"
 #include "settings.hpp"
+#include "log_file.hpp"
 #include "body.hpp"
 #include "gobjects_direct.hpp"
 #include "drawn.hpp"
@@ -1456,45 +1457,6 @@ inline std::string drawnInventory(const Mem& mem, uintptr_t pawn, const FVector&
     out += b;
     return out;
 }
-
-// A log beside settings.cfg, a line at a time with the time of day in front.
-// A match played is then enough to see why something went as it did, with
-// nothing pasted. More than one thread may write to one.
-struct LogFile {
-    explicit LogFile(const char* name) : name(name) {}
-    const char* name;
-    FILE* f = nullptr;
-    bool tried = false;
-    std::mutex m;
-    void say(const char* fmt, ...) {
-        std::lock_guard<std::mutex> lk(m);
-        if (!f && !tried) {
-            tried = true;
-            const std::string& sp = settingsPath();
-            const size_t slash = sp.find_last_of('/');
-            const std::string path = (slash == std::string::npos ? std::string() : sp.substr(0, slash + 1))
-                                   + name;
-            struct stat st{};
-            if (::stat(path.c_str(), &st) == 0 && st.st_size > 20 * 1024 * 1024)
-                std::rename(path.c_str(), (path + ".old").c_str());
-            f = fopen(path.c_str(), "a");
-        }
-        if (!f) return;
-        const auto now = std::chrono::system_clock::now();
-        const std::time_t tt = std::chrono::system_clock::to_time_t(now);
-        const int ms = (int)(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                 now.time_since_epoch()).count() % 1000);
-        std::tm tmv{};
-        localtime_r(&tt, &tmv);
-        fprintf(f, "%02d:%02d:%02d.%03d ", tmv.tm_hour, tmv.tm_min, tmv.tm_sec, ms);
-        va_list ap;
-        va_start(ap, fmt);
-        vfprintf(f, fmt, ap);
-        va_end(ap);
-        fputc('\n', f);
-        fflush(f);
-    }
-};
 
 // What visibility saw: every player's stamps a second, and at once whatever
 // has gone wrong before: someone leaving the list, a verdict turning, a stamp

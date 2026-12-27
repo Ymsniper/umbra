@@ -16,7 +16,7 @@
 #include "global.hpp"
 #include "structs.hpp"
 
-#include <raylib.h>
+#include "hud.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -64,14 +64,6 @@ inline bool wantsDarkInk(Color c) {
     return (0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b) / 255.f > 0.55f;
 }
 
-// raylib culls triangles wound the wrong way, and expects them counter-clockwise
-// as they appear on screen, which with y pointing down is a negative cross.
-inline void fillTri(Vector2 a, Vector2 b, Vector2 c, Color col) {
-    const float cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-    if (cross > 0.f) std::swap(b, c);
-    DrawTriangle(a, b, c, col);
-}
-
 // The pin: a disc with a tip pointing along `u`, as one fan from the centre so a
 // translucent fill has no seam where a separate circle and triangle overlap.
 // `tip` is the distance from the centre to the point.
@@ -82,24 +74,24 @@ inline void fillPin(Vector2 C, Vector2 u, float r, float tip, Color col) {
     Vector2 pts[kArc + 2];
     int n = 0;
     pts[n++] = Vector2{C.x + u.x * tip, C.y + u.y * tip};
-    const float a0 = base + half, a1 = base + 2.f * PI - half;
+    const float a0 = base + half, a1 = base + 2.f * hud::pi - half;
     for (int i = 0; i <= kArc; i++) {
         const float a = a0 + (a1 - a0) * (float)i / (float)kArc;
         pts[n++] = Vector2{C.x + r * std::cos(a), C.y + r * std::sin(a)};
     }
-    for (int i = 0; i < n; i++) fillTri(C, pts[i], pts[(i + 1) % n], col);
+    for (int i = 0; i < n; i++) hud::hud_triangle(hud::frame.canvas, C, pts[i], pts[(i + 1) % n], col);
 }
 
 // Glyph outlined in a contrasting colour, as the ESP labels are, so it holds up
 // over bright scenery and dark alike.
-inline void label(const Font& font, const char* s, float x, float y, float size,
+inline void label(const char* s, float x, float y, float size,
                   Color ink, Color edge, float thick = 1.f) {
-    if (font.texture.id == 0 || !s || !*s) return;
+    if (!s || !*s) return;
     static const float ox[8] = {-1, 1, 0, 0, -1, 1, -1, 1};
     static const float oy[8] = {0, 0, -1, 1, -1, -1, 1, 1};
     for (int i = 0; i < 8; i++)
-        DrawTextEx(font, s, Vector2{x + ox[i] * thick, y + oy[i] * thick}, size, 0.f, edge);
-    DrawTextEx(font, s, Vector2{x, y}, size, 0.f, ink);
+        hud::hud_text(hud::frame.canvas, s, Vector2{x + ox[i] * thick, y + oy[i] * thick}, size, edge);
+    hud::hud_text(hud::frame.canvas, s, Vector2{x, y}, size, ink);
 }
 
 // Red through yellow to green, like the ESP's health bar.
@@ -157,8 +149,8 @@ inline Vector2 pointing(const EntityData& e, const ViewInfo& vi, const FMatrix& 
     const double right = dx * vp.m[1][0] + dy * vp.m[1][1] + dz * vp.m[1][2];
     const double up    = dx * vp.m[2][0] + dy * vp.m[2][1] + dz * vp.m[2][2];
 
-    const double rel = std::remainder(std::atan2(dy, dx) * 180.0 / PI - vi.Rotation.Yaw, 360.0)
-                     * PI / 180.0;
+    const double rel = std::remainder(std::atan2(dy, dx) * 180.0 / hud::pi - vi.Rotation.Yaw, 360.0)
+                     * hud::pi / 180.0;
     const Vector2 bearing{(float)std::sin(rel), (float)-std::cos(rel)};
 
     // worldToScreen puts the player at centre + (right, -up) * scale / depth,
@@ -223,7 +215,7 @@ inline void declutter(std::vector<Pin>& pins, DistAt distAt) {
     if (n < 2) return;
     std::sort(pins.begin(), pins.end(), [](const Pin& a, const Pin& b) { return a.ang < b.ang; });
     const float kGap = 6.f;
-    const float kMaxShift = 30.f * PI / 180.f;
+    const float kMaxShift = 30.f * hud::pi / 180.f;
     auto angleFor = [](float chord, float dist) {
         return 2.f * std::asin(std::min(1.f, chord / (2.f * std::max(1.f, dist))));
     };
@@ -247,7 +239,7 @@ inline void declutter(std::vector<Pin>& pins, DistAt distAt) {
             Pin& a = pins[i];
             Pin& b = pins[(i + 1) % n];
             float gap = b.ang - a.ang;
-            if (i + 1 == n) gap += 2.f * PI;
+            if (i + 1 == n) gap += 2.f * hud::pi;
             const float want = need(a, b);
             if (gap >= want) continue;
             const float push = (want - gap) * 0.5f;
@@ -279,12 +271,12 @@ inline void heightMark(float x, float cy, float s, int dir, Color ink, Color edg
         const float l = std::sqrt(dx * dx + dy * dy);
         return l > 0.f ? Vector2{p.x + dx / l * o * 1.6f, p.y + dy / l * o * 1.6f} : p;
     };
-    fillTri(grow(a), grow(b), grow(c), edge);
-    fillTri(a, b, c, ink);
+    hud::hud_triangle(hud::frame.canvas, grow(a), grow(b), grow(c), edge);
+    hud::hud_triangle(hud::frame.canvas, a, b, c, ink);
 }
 
 // `now` is seconds on any steady clock; it paces the fades and the flicker.
-inline void draw(const Font& font, const EntityData* ents, int count, const ViewInfo& vi,
+inline void draw(const EntityData* ents, int count, const ViewInfo& vi,
                  const FMatrix& vp, int sw, int sh, double now) {
     auto& tr = tracks();
     static double last = now;
@@ -367,7 +359,7 @@ inline void draw(const Font& font, const EntityData* ents, int count, const View
             if (g_oofDistance) {
                 char buf[16];
                 snprintf(buf, sizeof buf, "%.0fm", e.distance);
-                w = MeasureTextEx(font, buf, ts, 0.f).x;
+                w = hud::hud_measure(hud::frame.canvas, buf, ts).x;
             }
             if (p.height != 0) w += (w > 0.f ? ts * 0.25f : 0.f) + ts * 0.7f;
             p.labelW = w;
@@ -402,7 +394,7 @@ inline void draw(const Font& font, const EntityData* ents, int count, const View
         const float a = p.alpha;
 
         if (lit)
-            DrawCircleGradient(C, r * 2.2f, withAlpha(kNeon, a * 0.40f), withAlpha(kNeon, 0.f));
+            hud::hud_gradient(hud::frame.canvas, C, r * 2.2f, withAlpha(kNeon, a * 0.40f), withAlpha(kNeon, 0.f));
 
         // Outline: the same pin grown by the outline width all round. While it
         // is lit the rim takes the squad's colour, so which squad is on top of
@@ -419,14 +411,14 @@ inline void draw(const Font& font, const EntityData* ents, int count, const View
         if (g_oofHealth && e.maxHealth > 0.0 && p.cls >= 0) {
             // Along the round back of the pin, from one flank to the other, so
             // it never crosses the tip.
-            const float base = std::atan2(u.y, u.x) * 180.f / PI;
-            const float half = std::acos(std::clamp(r / tip, -1.f, 1.f)) * 180.f / PI;
+            const float base = std::atan2(u.y, u.x) * 180.f / hud::pi;
+            const float half = std::acos(std::clamp(r / tip, -1.f, 1.f)) * 180.f / hud::pi;
             const float from = base + half, span = 360.f - 2.f * half;
             const float t = std::clamp((float)(e.health / e.maxHealth), 0.f, 1.f);
-            DrawRing(C, r + o * 0.2f, r + o + 1.5f, from, from + span, 32,
+            hud::hud_ring(hud::frame.canvas, C, r + o * 0.2f, r + o + 1.5f, from, from + span, 32,
                      withAlpha(rgba(25, 25, 25), a));
             if (t > 0.f)
-                DrawRing(C, r + o * 0.2f, r + o + 1.5f, from, from + span * t, 32,
+                hud::hud_ring(hud::frame.canvas, C, r + o * 0.2f, r + o + 1.5f, from, from + span * t, 32,
                          withAlpha(healthTint(e.health, e.maxHealth), a));
         }
 
@@ -434,8 +426,8 @@ inline void draw(const Font& font, const EntityData* ents, int count, const View
             static const char* kLetters[3] = {"L", "M", "H"};
             const char* s = kLetters[p.cls];
             const float fs = r * 1.3f;
-            const Vector2 m = MeasureTextEx(font, s, fs, 0.f);
-            // raylib's line box is taller than a capital, which leaves capitals
+            const Vector2 m = hud::hud_measure(hud::frame.canvas, s, fs);
+            // The line box is taller than a capital, which leaves capitals
             // riding high when the box is centred; lowering by a few percent of
             // the size centres the letter itself.
             const float lx = C.x - m.x * 0.5f, ly = C.y - m.y * 0.5f + fs * 0.04f;
@@ -443,9 +435,9 @@ inline void draw(const Font& font, const EntityData* ents, int count, const View
             // contrast. A light outline around it would stack up over the thin
             // strokes and turn the letter pale.
             if (wantsDarkInk(body))
-                DrawTextEx(font, s, Vector2{lx, ly}, fs, 0.f, withAlpha(rgba(10, 10, 10), a));
+                hud::hud_text(hud::frame.canvas, s, Vector2{lx, ly}, fs, withAlpha(rgba(10, 10, 10), a));
             else
-                label(font, s, lx, ly, fs, withAlpha(WHITE, a), withAlpha(BLACK, a * 0.8f), 0.8f);
+                label(s, lx, ly, fs, withAlpha(WHITE, a), withAlpha(BLACK, a * 0.8f), 0.8f);
         }
 
         if (p.labelW > 0.f) {
@@ -460,7 +452,7 @@ inline void draw(const Font& font, const EntityData* ents, int count, const View
             const float textA = p.master * (p.dim + (1.f - p.dim) * 0.5f) * p.fade;
             const Color ink  = withAlpha(lit ? kNeon : rgba(235, 235, 235), textA);
             const Color edge = withAlpha(BLACK, textA * 0.9f);
-            if (buf[0]) label(font, buf, cx - w * 0.5f, cy - ts * 0.5f, ts, ink, edge);
+            if (buf[0]) label(buf, cx - w * 0.5f, cy - ts * 0.5f, ts, ink, edge);
             if (mark > 0.f) heightMark(cx + w * 0.5f - mark, cy, mark, p.height, ink, edge);
         }
     }

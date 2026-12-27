@@ -6,7 +6,14 @@
 #include "global.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <cctype>
+#include <climits>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -185,13 +192,25 @@ inline bool loadSettings(const char* path = nullptr) {
         if (eq == std::string::npos) continue;
         std::string k = line.substr(0, eq), v = line.substr(eq + 1);
         while (!k.empty() && isspace((unsigned char)k.back()))  k.pop_back();
-        while (!v.empty() && isspace((unsigned char)v.front())) v.erase(v.begin());
+        while (!v.empty() && std::isspace((unsigned char)v.back())) v.pop_back();
         auto it = fields.find(k);
-        if (it == fields.end()) continue;
-        switch (it->second.kind) {
-            case SettingRef::BOOL:  *(bool*) it->second.p = (atoi(v.c_str()) != 0); break;
-            case SettingRef::INT:   *(int*)  it->second.p = atoi(v.c_str());        break;
-            case SettingRef::FLOAT: *(float*)it->second.p = (float)atof(v.c_str()); break;
+        if (it == fields.end() || v.empty()) continue;
+        const auto& field = it->second;
+        char* end = nullptr;
+        errno = 0;
+        if (field.kind == SettingRef::FLOAT) {
+            const float value = std::strtof(v.c_str(), &end);
+            if (errno || end != v.c_str() + v.size() || !std::isfinite(value)) continue;
+            *static_cast<float*>(field.p) = value;
+        } else {
+            const long value = std::strtol(v.c_str(), &end, 10);
+            if (errno || end != v.c_str() + v.size() || value < INT_MIN || value > INT_MAX) continue;
+            if (field.kind == SettingRef::BOOL) {
+                if (value != 0 && value != 1) continue;
+                *static_cast<bool*>(field.p) = value != 0;
+            } else {
+                *static_cast<int*>(field.p) = static_cast<int>(value);
+            }
         }
         n++;
     }
@@ -238,16 +257,6 @@ inline uint64_t settingsFingerprint() {
 // session that went wrong can be undone by hand.
 inline bool saveSettings(const char* path = nullptr) {
     const std::string target = path ? std::string(path) : settingsPath();
-    const std::string tmp    = target + ".new";
-    FILE* fp = fopen(tmp.c_str(), "w");
-    if (!fp) return false;
-    {
-        std::ifstream prev(target, std::ios::binary);
-        if (prev) {
-            std::ofstream bak(target + ".bak", std::ios::binary);
-            bak << prev.rdbuf();
-        }
-    }
     std::ostringstream f;
     f << "# TheFinals menu settings. Delete this file to go back to defaults.\n";
     for (auto& kv : settingFields()) {
@@ -266,11 +275,43 @@ inline bool saveSettings(const char* path = nullptr) {
         f << buf;
     }
     const std::string out = f.str();
-    const bool ok = fwrite(out.data(), 1, out.size(), fp) == out.size();
-    fflush(fp);
-    fsync(fileno(fp));
-    fclose(fp);
-    if (!ok) { ::remove(tmp.c_str()); return false; }
-    if (::rename(tmp.c_str(), target.c_str()) != 0) { ::remove(tmp.c_str()); return false; }
-    return true;
+    struct stat st{};
+    const bool exists = ::lstat(target.c_str(), &st) == 0;
+    if (!exists && errno != ENOENT) return false;
+    if (exists) {
+        if (!S_ISREG(st.st_mode)) return false;
+        if (st.st_size == static_cast<off_t>(out.size())) {
+            std::ifstream prev(target, std::ios::binary);
+            std::string bytes(out.size(), '\0');
+            if (!prev.read(bytes.data(), bytes.size())) return false;
+            if (bytes == out) return true;
+        }
+    }
+
+    const std::string backup = target + ".bak";
+    std::string tmp = target + ".new.XXXXXX";
+    const int fd = ::mkstemp(tmp.data());
+    if (fd < 0) return false;
+    FILE* fp = ::fdopen(fd, "w");
+    if (!fp) {
+        ::close(fd);
+        ::unlink(tmp.c_str());
+        return false;
+    }
+    bool ok = fwrite(out.data(), 1, out.size(), fp) == out.size() &&
+              !ferror(fp) && fflush(fp) == 0 && ::fsync(fd) == 0;
+    if (fclose(fp) != 0) ok = false;
+    if (ok && !exists && ::rename(tmp.c_str(), target.c_str()) == 0) return true;
+    if (ok && exists) {
+        // Exchange keeps the old file at tmp until the backup rename succeeds.
+        auto exchange = [&] {
+            return ::renameat2(AT_FDCWD, tmp.c_str(), AT_FDCWD, target.c_str(), RENAME_EXCHANGE);
+        };
+        if (exchange() == 0) {
+            if (::rename(tmp.c_str(), backup.c_str()) == 0) return true;
+            if (exchange() != 0) return false; // Leave the original at tmp for recovery.
+        }
+    }
+    ::unlink(tmp.c_str());
+    return false;
 }

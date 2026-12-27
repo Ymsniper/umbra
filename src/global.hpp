@@ -325,8 +325,7 @@ inline int   g_bodyShown       = 0;      // runtime: players posed this frame
 inline int   g_bodyBuilt       = 0;      // runtime: meshes read
 inline int   g_bodyRefused     = 0;      // runtime: meshes that did not fit
 
-// ── sonar: a live top-down view of where the enemies are, in a window of its
-// own so it can sit anywhere, including on a second screen.
+// Sonar layout is relative to the main overlay, not the desktop.
 inline bool  g_sonarEnabled = false;
 inline float g_sonarRange   = 60.f;    // metres from the centre to the rim
 inline int   g_sonarAlpha   = 200;     // opacity of the whole window

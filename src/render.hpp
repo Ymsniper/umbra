@@ -11,7 +11,7 @@
 #include "global.hpp"
 #include "skeleton.hpp"
 #include "structs.hpp"
-#include <raylib.h>
+#include "hud.hpp"
 #include "colors.hpp"
 #include "offscreen.hpp"
 #include "hitbox.hpp"
@@ -20,7 +20,6 @@
 #include "hand.hpp"
 #include <map>
 #include <thread>
-#include <rlgl.h>
 #include <cstdio>
 #include <cmath>
 
@@ -36,24 +35,24 @@ inline Color healthColor(double hp, double maxHp) {
     return rgba((int)(255 * (1.f - ratio)), (int)(255 * ratio), 0, 220);
 }
 
-// raylib has no text outline, and unoutlined labels disappear over bright
+// Unoutlined labels disappear over bright
 // scenery. Ring the glyphs in black first, then draw the text itself.
-inline void drawTextOutlined(const Font& font, const char* s, float x, float y,
+inline void drawTextOutlined(const char* s, float x, float y,
                              float size, Color col) {
-    if (font.texture.id == 0 || !s || !*s) return;
+    if (!s || !*s) return;
     const Color edge = rgba(0, 0, 0, col.a);
     static const float ox[8] = {-1, 1,  0, 0, -1,  1, -1, 1};
     static const float oy[8] = { 0, 0, -1, 1, -1, -1,  1, 1};
     for (int i = 0; i < 8; i++)
-        DrawTextEx(font, s, Vector2{x + ox[i], y + oy[i]}, size, 0.f, edge);
-    DrawTextEx(font, s, Vector2{x, y}, size, 0.f, col);
+        hud::hud_text(hud::frame.canvas, s, Vector2{x + ox[i], y + oy[i]}, size, edge);
+    hud::hud_text(hud::frame.canvas, s, Vector2{x, y}, size, col);
 }
 
-inline void drawTextCentered(const Font& font, const char* s, float cx, float y,
+inline void drawTextCentered(const char* s, float cx, float y,
                              float size, Color col) {
-    if (font.texture.id == 0 || !s || !*s) return;
-    const Vector2 m = MeasureTextEx(font, s, size, 0.f);
-    drawTextOutlined(font, s, cx - m.x * 0.5f, y, size, col);
+    if (!s || !*s) return;
+    const Vector2 m = hud::hud_measure(hud::frame.canvas, s, size);
+    drawTextOutlined(s, cx - m.x * 0.5f, y, size, col);
 }
 
 // Character capsule half-height in UE units. RootComponent sits at the capsule
@@ -80,7 +79,7 @@ inline bool espColour(const EntityData& ent, Color& out) {
 }
 
 // Draw a single entity
-inline void drawEntity(const Font& font, const EntityData& ent,
+inline void drawEntity(const EntityData& ent,
                        const FMatrix& vp, int sw, int sh)
 {
     // Style 2 hides what you cannot shoot; style 1 (default) keeps it on screen
@@ -144,7 +143,7 @@ inline void drawEntity(const Font& font, const EntityData& ent,
             Vec2 a, b;
             if (!worldToScreen(vp, ent.rigBones[i], a, sw, sh)) continue;
             if (!worldToScreen(vp, ent.rigBones[p], b, sw, sh)) continue;
-            DrawLineEx(Vector2{a.x, a.y}, Vector2{b.x, b.y}, thick, rigCol);
+            hud::hud_line(hud::frame.canvas, Vector2{a.x, a.y}, Vector2{b.x, b.y}, thick, rigCol);
         }
     }
 
@@ -229,7 +228,7 @@ inline void drawEntity(const Font& font, const EntityData& ent,
                        cx - width * 0.5f, head.y, width, h2f,
                        col.r, col.g, col.b, colA.a), fflush(stdout);
 
-            DrawRectangleLinesEx(Rectangle{cx - width * 0.5f, head.y, width, h2f},
+            hud::hud_rect(hud::frame.canvas, Rectangle{cx - width * 0.5f, head.y, width, h2f},
                                  thick, colA);
 
             // Behind cover -> cross it out. The box still shows WHERE he is and
@@ -241,14 +240,14 @@ inline void drawEntity(const Font& font, const EntityData& ent,
                 // is behind cover.
                 const float r  = 0.5f * std::min(width, h2f);
                 const float rt = std::max(1.f, g_visXThick);
-                DrawRing(Vector2{cx, head.y + h2f * 0.5f}, std::max(0.f, r - rt), r, 0.f, 360.f, 32, colA);
+                hud::hud_ring(hud::frame.canvas, Vector2{cx, head.y + h2f * 0.5f}, std::max(0.f, r - rt), r, 0.f, 360.f, 32, colA);
             } else if (visDim) {
                 const float x0 = cx - width * 0.5f, x1 = cx + width * 0.5f;
                 const float y0 = head.y,            y1 = head.y + h2f;
                 const Color xc = withA(col, false);
                 const float xt = std::max(1.f, g_visXThick);
-                DrawLineEx(Vector2{x0, y0}, Vector2{x1, y1}, xt, xc);
-                DrawLineEx(Vector2{x1, y0}, Vector2{x0, y1}, xt, xc);
+                hud::hud_line(hud::frame.canvas, Vector2{x0, y0}, Vector2{x1, y1}, xt, xc);
+                hud::hud_line(hud::frame.canvas, Vector2{x1, y0}, Vector2{x0, y1}, xt, xc);
             }
 
             // Snapline from the bottom centre of the screen. A thin distant box
@@ -260,7 +259,7 @@ inline void drawEntity(const Font& font, const EntityData& ent,
                                    : Vector2{(float)sw * 0.5f, (float)sh};
                 const Vector2 to   = g_espSnapCenter ? Vector2{cx, head.y + h2f * 0.5f}
                                                      : Vector2{cx, head.y + h2f};
-                DrawLineEx(from, to, std::max(1.f, thick * 0.6f), colA);
+                hud::hud_line(hud::frame.canvas, from, to, std::max(1.f, thick * 0.6f), colA);
             }
 
             // health bar on the left side
@@ -270,10 +269,10 @@ inline void drawEntity(const Font& font, const EntityData& ent,
                 ratio = std::max(0.f, std::min(1.f, ratio));
                 const float bx = cx - width * 0.5f - 6.f;
 
-                DrawRectangleRec(Rectangle{bx, head.y, 4.f, barH},
+                hud::hud_rect(hud::frame.canvas, Rectangle{bx, head.y, 4.f, barH}, 0.f,
                                  rgba(40, 40, 40, (int)(180 * masterA / 255.f)));
-                DrawRectangleRec(Rectangle{bx, head.y + barH * (1.f - ratio),
-                                           4.f, barH * ratio},
+                hud::hud_rect(hud::frame.canvas, Rectangle{bx, head.y + barH * (1.f - ratio),
+                                           4.f, barH * ratio}, 0.f,
                                  healthColor(ent.health, ent.maxHealth));
             }
         }
@@ -286,21 +285,21 @@ inline void drawEntity(const Font& font, const EntityData& ent,
         float ty = sRoot.y - ts * 2.4f;
 
         if (g_espName && !ent.name.empty()) {
-            drawTextCentered(font, ent.name.c_str(), sRoot.x, ty, ts,
+            drawTextCentered(ent.name.c_str(), sRoot.x, ty, ts,
                              withA(col, visDim));
             ty += ts + 2.f;
         }
 
         if (g_espHealth) {
             snprintf(buf, sizeof(buf), "%.0f/%.0f HP", ent.health, ent.maxHealth);
-            drawTextCentered(font, buf, sRoot.x, ty, ts - 1.f,
+            drawTextCentered(buf, sRoot.x, ty, ts - 1.f,
                              withA(healthColor(ent.health, ent.maxHealth), visDim));
             ty += ts + 1.f;
         }
 
         if (g_espDistance) {
             snprintf(buf, sizeof(buf), "%.0fm", ent.distance);
-            drawTextCentered(font, buf, sRoot.x, ty, ts - 2.f,
+            drawTextCentered(buf, sRoot.x, ty, ts - 2.f,
                              withA(rgba(200, 200, 200), visDim));
         }
     }
@@ -523,10 +522,10 @@ inline void triggerUpdate(bool active, bool wantFire) {
 }
 
 // Main render frame
-inline void renderFrame(const Font& font)
+inline void renderFrame()
 {
-    const int sw = GetScreenWidth();
-    const int sh = GetScreenHeight();
+    const int sw = hud::frame.width;
+    const int sh = hud::frame.height;
     g_viewW.store(sw, std::memory_order_relaxed);
     g_viewH.store(sh, std::memory_order_relaxed);
 
@@ -581,9 +580,9 @@ inline void renderFrame(const Font& font)
             outline::draw(items, vp, sw, sh, g_espOutlineWidth, g_espOutlineFill);
         }
         for (int i = 0; i < g_entityCount; i++)
-            drawEntity(font, g_entities[i], vp, sw, sh);
+            drawEntity(g_entities[i], vp, sw, sh);
         // After the boxes, so a pin is never drawn under one.
-        oof::draw(font, g_entities, g_entityCount, vi, vp, sw, sh,
+        oof::draw(g_entities, g_entityCount, vi, vp, sw, sh,
                   std::chrono::duration<double>(
                       std::chrono::steady_clock::now().time_since_epoch()).count());
     }
@@ -674,7 +673,7 @@ inline void renderFrame(const Font& font)
 
     // Targets inside this ring are the ones the aim will take.
     if (g_aimShowFov && g_aimEnabled)
-        DrawCircleLinesV(Vector2{sw * 0.5f, sh * 0.5f}, g_aimFovPx,
+        hud::hud_circle(hud::frame.canvas, Vector2{sw * 0.5f, sh * 0.5f}, g_aimFovPx, 1.f,
                          rgba(255, 255, 255, g_espAlpha / 2));
 
     static hit::Hold s_zone;
@@ -880,7 +879,7 @@ inline void renderFrame(const Font& font)
             // first fraction of a second on a target, the wander and the shake
             // throughout. Degrees become pixels at the middle of the view,
             // where every pull here is measured.
-            const double dt = (double)GetFrameTime();
+            const double dt = (double)hud::frame.delta;
             const hit::Ray mid = trigRay.ok ? trigRay : hit::rayThrough(vp, cx, cy, sw, sh);
             const double pxPerDeg = mid.ok ? hand::kPi / 180.0 / mid.pxAt1 : 0.0;
             const double togoDeg = pxPerDeg > 0.0 ? std::hypot(bestX, bestY) / pxPerDeg : 0.0;
@@ -935,7 +934,7 @@ inline void renderFrame(const Font& font)
                         v = v - g_entities[i].velocity;
                         break;
                     }
-                const double dt = std::clamp((double)GetFrameTime(), 0.001, 0.05);
+                const double dt = std::clamp((double)hud::frame.delta, 0.001, 0.05);
                 if (!hit::crossing(vp, sw, sh, t.origin, v, dt, carryX, carryY))
                     carryX = carryY = 0.f;
             }

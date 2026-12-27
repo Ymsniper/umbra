@@ -11,68 +11,50 @@ endif()
 add_compile_options(-O2 -Wall -Wno-unused-variable)
 
 # ── Sources ───────────────────────────────────────────────────────────────────
-# Xlib lives in its own translation unit: X.h has `typedef XID Font`, which
-# collides with raylib's Font struct, so no file may include both.
 set(SOURCES
     src/main.cpp
     src/x11_overlay.cpp
     src/vmouse.cpp
     src/menu.cpp
-    src/sonar.cpp
-    third_party/rlImGui/rlImGui.cpp
-    third_party/imgui/imgui.cpp
-    third_party/imgui/imgui_draw.cpp
-    third_party/imgui/imgui_tables.cpp
-    third_party/imgui/imgui_widgets.cpp)
+    src/sonar.cpp)
 
 add_executable(TheFinals ${SOURCES})
+target_include_directories(TheFinals PRIVATE src)
 
-target_include_directories(TheFinals PRIVATE
-    src
-    third_party/imgui
-    third_party/rlImGui)
-
-# rlImGui ships an optional Font Awesome atlas we do not use.
-target_compile_definitions(TheFinals PRIVATE NO_FONT_AWESOME)
-
-# ── raylib ────────────────────────────────────────────────────────────────────
-# Arch/CachyOS:   sudo pacman -S raylib
-# Ubuntu/Debian:  sudo apt install libraylib-dev   (24.04+; older releases are
-#                 too old, build from source instead)
-# From source:
-#   git clone --depth 1 https://github.com/raysan5/raylib.git && cd raylib
-#   cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
-#   sudo cmake --install build
-find_package(raylib QUIET)
-if(raylib_FOUND)
-    target_link_libraries(TheFinals raylib)
-else()
-    find_package(PkgConfig REQUIRED)
-    pkg_check_modules(RAYLIB REQUIRED raylib)
-    target_include_directories(TheFinals PRIVATE ${RAYLIB_INCLUDE_DIRS})
-    target_link_libraries(TheFinals ${RAYLIB_LIBRARIES})
-    message(STATUS "raylib: found through pkg-config")
+# eframe owns the X11 window and OpenGL context. Keep Cargo output in the build tree.
+find_program(CARGO_EXECUTABLE cargo)
+if(NOT CARGO_EXECUTABLE)
+    message(FATAL_ERROR "Install Rust and Cargo to build the egui overlay")
 endif()
+set(OVERLAY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/overlay")
+set(OVERLAY_LIB "${CMAKE_CURRENT_BINARY_DIR}/cargo/release/libumbra_overlay.a")
+file(GLOB_RECURSE OVERLAY_SOURCES CONFIGURE_DEPENDS "${OVERLAY_DIR}/src/*")
+add_custom_command(OUTPUT "${OVERLAY_LIB}"
+    COMMAND "${CARGO_EXECUTABLE}" build --release --locked
+            --manifest-path "${OVERLAY_DIR}/Cargo.toml"
+            --target-dir "${CMAKE_CURRENT_BINARY_DIR}/cargo"
+    DEPENDS ${OVERLAY_SOURCES} "${OVERLAY_DIR}/Cargo.toml" "${OVERLAY_DIR}/Cargo.lock"
+    VERBATIM)
+add_custom_target(umbra_overlay DEPENDS "${OVERLAY_LIB}")
+add_dependencies(TheFinals umbra_overlay)
+target_link_libraries(TheFinals "${OVERLAY_LIB}")
 
 # ── pthreads ──────────────────────────────────────────────────────────────────
 find_package(Threads REQUIRED)
 target_link_libraries(TheFinals Threads::Threads m dl)
 
 # ── X11 ───────────────────────────────────────────────────────────────────────
-# The game runs on XWayland under KDE Plasma Wayland, and so does the overlay.
-# X11 gives the click-through input shape, absolute positioning, and the global
-# pointer and key state the overlay needs while it has no focus.
-# XShape (libXext) is required, not optional: without it the overlay would sit
-# on top of the game swallowing every click.
-#   Arch/CachyOS:  sudo pacman -S libx11 libxext
-#   Ubuntu/Debian: sudo apt install libx11-dev libxext-dev
 find_package(X11 REQUIRED)
-if(NOT X11_Xext_FOUND)
-    message(FATAL_ERROR
-        "XShape (libXext) not found. Without it the overlay blocks every mouse "
-        "click. Arch: sudo pacman -S libxext   Debian: sudo apt install libxext-dev")
-endif()
-target_include_directories(TheFinals PRIVATE ${X11_INCLUDE_DIR})
-target_link_libraries(TheFinals ${X11_LIBRARIES} ${X11_Xext_LIB})
+target_link_libraries(TheFinals X11::X11)
 
 message(STATUS "Build type: ${CMAKE_BUILD_TYPE}")
+
+include(CTest)
+if(BUILD_TESTING)
+    foreach(name hand squads settings ui_state)
+        add_executable(${name}_test test/${name}_test.cpp)
+        target_include_directories(${name}_test PRIVATE src)
+        target_compile_options(${name}_test PRIVATE -UNDEBUG)
+        add_test(NAME ${name} COMMAND ${name}_test)
+    endforeach()
+endif()

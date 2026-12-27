@@ -3,9 +3,9 @@
 // Copyright (C) 2026 Ymsniper
 // Squad colours, shared by the overlay and the sonar so a player is the
 // same colour in both.
-#include <raylib.h>
+#include "hud.hpp"
 
-// Builds a raylib Color from ints, clamped. Channels here are computed from
+// Builds a Color from ints, clamped. Channels here are computed from
 // alphas and ratios, so one clamping helper keeps the narrowing in one place.
 inline Color rgba(int r, int g, int b, int a = 255) {
     auto c8 = [](int v) -> unsigned char {

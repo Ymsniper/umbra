@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Build Umbra. Requires raylib 5+, X11 and XShape development packages.
-# ImGui and rlImGui are vendored in third_party/ and need nothing installed.
+# Build Umbra. Requires Cargo, Rust and X11 development headers.
 #   ./build.sh            configure (if needed) and build
 #   ./build.sh clean      start from a fresh build directory
 set -euo pipefail

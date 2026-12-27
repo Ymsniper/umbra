@@ -9,10 +9,10 @@ Everything Umbra needs, why it needs it, and how to install it.
 | Component | Needed for | Notes |
 |-----------|-----------|-------|
 | C++17 compiler, CMake ≥ 3.16 | building | GCC or Clang |
-| **raylib 5.0+** | window and drawing | built and tested against 6.0 |
-| Dear ImGui + rlImGui | the settings menu | vendored in `third_party/`, nothing to install |
-| libX11 | overlay positioning, hotkeys | |
-| libXext (XShape) | click-through | without it the overlay **blocks your clicks** |
+| Rust 1.95+ and Cargo | egui HUD, menu and sonar | CMake builds the locked crate in `overlay/` |
+| OpenGL 3.3+ | Glow rendering and outline shader | use a composited display with an ARGB visual |
+| libX11 | host window lookup, hotkeys | |
+| XShape | click-through | required at runtime by x11rb |
 | pthreads | reader thread | part of glibc |
 | Kernel headers | the optional kernel module | toolchain is auto-detected |
 | X11 or XWayland | running | pure Wayland will not work (see below) |
@@ -25,47 +25,23 @@ Everything Umbra needs, why it needs it, and how to install it.
 ### Arch, CachyOS, EndeavourOS
 
 ```bash
-sudo pacman -S --needed base-devel cmake raylib libx11 libxext
+sudo pacman -S --needed base-devel cmake rust libx11 libxkbcommon-x11
 ```
 
 ### Ubuntu 24.04+, Debian 13+
 
 ```bash
-sudo apt install build-essential cmake libraylib-dev libx11-dev libxext-dev
+sudo apt install build-essential cmake cargo rustc libx11-dev libxkbcommon-x11-0
 ```
-
-Check the version, because older releases package a raylib that is too old:
-
-```bash
-pkg-config --modversion raylib            # must be 5.0 or newer
-```
-
-If it reports below 5.0, build raylib from source (below).
 
 ### Fedora
 
 ```bash
-sudo dnf install gcc-c++ cmake raylib-devel libX11-devel libXext-devel
+sudo dnf install gcc-c++ cmake cargo rust libX11-devel libxkbcommon-x11
 ```
 
-Same caveat: confirm raylib is 5.0 or newer.
-
----
-
-## Building raylib from source
-
-Only needed if your distro ships a raylib older than 5.0.
-
-```bash
-git clone --depth 1 https://github.com/raysan5/raylib.git
-cd raylib
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
-cmake --build build -j$(nproc)
-sudo cmake --install build
-```
-
-The menu needs nothing installed: Dear ImGui and rlImGui are vendored in
-`third_party/` and compiled straight into the binary.
+Check `rustc --version` before building. Use a current stable toolchain if
+your distro ships an older version. Cargo downloads dependencies on the first build.
 
 ---
 
@@ -137,30 +113,20 @@ global input. This is a design decision in Wayland, not a missing feature.
 | Wayland **with XWayland** (KDE Plasma, GNOME, Hyprland, …) | yes |
 | Wayland with no XWayland | no |
 
-On a Wayland session, force the X11 backend:
-
-```bash
-DISPLAY=:0 WAYLAND_DISPLAY= ./run.sh
-```
+On Hyprland or another Wayland compositor, launch `./run.sh` from your
+desktop session. It selects X11 for its own processes and uses the `DISPLAY`
+assigned by XWayland. Do not hard-code `:0`. Native Wayland without XWayland
+is not supported.
 
 Nothing here is tied to a particular desktop environment. KDE Plasma is what it
 was developed on, nothing more.
 
-### The game must be in Windowed mode
+### Client window
 
-Set the game to **Windowed**. In Fullscreen it owns the display and nothing may
-draw over it, so the overlay runs correctly and stays invisible.
-
-The overlay locates the game's window and matches its position and size,
-rechecking periodically, so it follows the window and adapts to any resolution.
-This log line confirms it:
-
-```
-[x11] game window at 0,0 2560x1440 - overlay will match
-```
-
-If it instead says `game window not found`, the overlay falls back to 0,0 at its
-default size and will very likely be misplaced.
+The overlay stays transparent until it matches the client window on the same
+X11 display. After attachment it follows moves and resizes. Hyprland supports
+composited fullscreen windows. Use windowed mode if fullscreen bypasses the
+compositor.
 
 ### Fonts
 
@@ -189,17 +155,10 @@ The kernel module is the better answer; it avoids loosening this system-wide.
 
 ```bash
 cmake --version                          # >= 3.16
-pkg-config --modversion raylib           # 5.0 or newer
+rustc --version                          # >= 1.95
 ls /lib/modules/$(uname -r)/build        # kernel headers, for the module
 echo "$XDG_SESSION_TYPE"                 # x11, or wayland (then use XWayland)
 ```
 
-A successful configure prints:
-
-```
--- XShape click-through: enabled
--- X11 found: TRUE
-```
-
-If it says XShape was **not** found, install `libxext` and rebuild; otherwise
-the overlay will swallow your mouse clicks.
+Run `./run.sh --overlay-test` on a machine with Lua, Xvfb, xauth, Mesa software
+rendering and X11/Xext/XTest development headers to test the overlay in isolation.

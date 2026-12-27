@@ -24,34 +24,28 @@ https://github.com/user-attachments/assets/858e94f2-762b-4c26-877f-fb490e66e42b
 
 ## Requirements
 
-* **raylib 5.0+** for the window and drawing
-* libX11 and libXext, CMake 3.16+, a C++17 compiler
-* Dear ImGui and rlImGui are vendored in `third_party/`; nothing to install
+* Rust 1.95+ and Cargo for the egui overlay
+* libX11, CMake 3.16+, a C++17 compiler and OpenGL 3.3+
 * **X11 or XWayland.** Pure Wayland will not work: the overlay needs XShape for
   click-through and global hotkey polling, and Wayland deliberately gives an
   external process neither. Any desktop is fine; X11 is the requirement, not
   a particular DE.
-* The game running under Proton or Wine, in **Windowed** mode rather than
-  Fullscreen, so the overlay can draw over it
+* The game running under Proton or Wine, with a composited X11 or XWayland window
 
 **Arch / CachyOS**
 
 ```bash
-sudo pacman -S --needed base-devel cmake raylib libx11 libxext
+sudo pacman -S --needed base-devel cmake rust libx11 libxkbcommon-x11
 ```
 
 **Ubuntu 24.04+ / Debian 13+**
 
 ```bash
-sudo apt install build-essential cmake libraylib-dev libx11-dev libxext-dev
-pkg-config --modversion raylib           # must be 5.0 or newer
+sudo apt install build-essential cmake cargo rustc libx11-dev libxkbcommon-x11-0
+rustc --version                          # 1.95 or newer
 ```
 
-Older releases package a raylib too old to build against; build it from source
-if `pkg-config` reports below 5.0.
-
-[REQUIREMENTS.md](REQUIREMENTS.md) covers the rest: building raylib from
-source, kernel headers for the module, Secure Boot, `ptrace_scope`, and how to
+[REQUIREMENTS.md](REQUIREMENTS.md) covers the rest, including kernel headers for the module, Secure Boot, `ptrace_scope`, and how to
 verify a working setup.
 
 ### Tested on
@@ -59,7 +53,7 @@ verify a working setup.
 ```
 CachyOS                kernel 7.1.2-3-cachyos, built with clang 22.1.6
 KDE Plasma 6.7.2       Wayland session, overlay running through XWayland
-raylib 6.0             CMake 4.3.4, GCC 16.1.1
+                      CMake 4.3.4, GCC 16.1.1
 Intel UHD + RTX 4060   game under Proton, Windowed
 ```
 
@@ -155,18 +149,30 @@ Unload with `sudo rmmod suite_kmod`.
 
 ## Run
 
-**Set the game to Windowed mode first.** In Fullscreen the game owns the display
-outright and nothing can draw over it, so the overlay will be running correctly
-and still be invisible.
+Use windowed mode if fullscreen bypasses your compositor. Hyprland can
+display the overlay above a composited fullscreen window.
 
 The overlay finds the game's window and matches its position and size,
 rechecking as you go, so it follows the window if you move or resize it, and
 adapts to any resolution.
 
+On Hyprland, Umbra registers a temporary no-blur rule for its own window
+before mapping it. The overlay follows the game to its workspace without
+switching your view. Closing the overlay removes the rule. On other X11
+desktops it follows the focused client and hides when you switch away.
+
+Each launch prints the path to a private `build/umbra-focus-*.log` file.
+It records focus changes, pointer crossings, menu input, workspace visibility,
+tracking failures and the existing gain pause/resume messages. X11 reports
+some pointer crossings with `GRAB` or `UNGRAB` mode. A cursor constraint
+can also change without a crossing, so the absence of those events is
+inconclusive. The log does not record keystrokes or pointer coordinates.
+
 ```bash
 ./run.sh                # finds the game PID by itself
 ./run.sh 12345          # or give it one
 ./run.sh -q             # quiet: a few status lines only, no update check
+./run.sh --overlay-test # exercise the egui window on Xvfb without a game
 ```
 
 Start it whenever you like, including at the menu. It re-resolves its objects
@@ -176,19 +182,28 @@ On start it also asks GitHub whether a newer release is out, and if there is one
 it says so, with a link. It never downloads or changes anything, and the tool
 does not wait for the answer.
 
+### Offline checks
+
+Run `cmake -S . -B build -DBUILD_TESTING=ON`, `cmake --build build`, then
+`ctest --test-dir build --output-on-failure`. The native tests use isolated
+fixtures. Run `./run.sh --overlay-test` separately for Lua and Xvfb checks.
+
 ### Controls
+
+Shortcuts require focus on the client or its open menu. Release a held key
+and press it again after switching back.
 
 | Key | Action |
 |-----|--------|
 | `INSERT` | Toggle the settings menu. While open, the overlay takes mouse clicks, and the aim assist, triggerbot and rapid fire stand down so the mouse is the menu's; while closed, clicks pass through to the game. |
 | `HOME` | Toggle the aim assist. |
 | `PAGE DOWN` | Mark the moment in `vis.log`, for a visibility verdict that looked wrong, and in `rapid.log`, for a shot that should not have come. |
-| `End` | Quit, with the overlay focused. `Ctrl-C` in the terminal also works. |
+| `End` | Quit even when the HUD is click-through. `Ctrl-C` in the terminal also works. |
 
-Settings are edited in the menu and written to `settings.cfg` a few seconds
-after they stop changing, as well as on exit, so a crash or a kill costs
-nothing. The file is replaced whole rather than rewritten in place, and the
-previous contents are kept once as `settings.cfg.bak`.
+Umbra saves changes to `settings.cfg` after three quiet seconds and on exit.
+A failed autosave retries after three seconds. A crash can lose unsaved edits.
+The last distinct version stays in `settings.cfg.bak`. An unchanged save leaves
+the backup alone.
 
 ---
 
@@ -249,9 +264,8 @@ included, and Far opacity how much of that the farthest pins keep.
 ### Sonar
 <img width="754" height="289" alt="sonar" src="https://github.com/user-attachments/assets/c502f090-42d2-412e-8105-202913c3caf0" />
 
-A radar in a window of its own, so it can sit beside the game or on a second
-screen rather than over the view. It turns with you: up is always the way you
-are facing, and you are the marker at the centre.
+The radar is drawn inside the game overlay. Up is the direction you face,
+and your marker stays at the centre.
 
 * **Squad colours**, the same ones the ESP draws, so a squad reads the same in
   both. Squadmates and spectators are left out; the sonar is for what you
@@ -261,8 +275,8 @@ are facing, and you are the marker at the centre.
 * **Range** is centre to rim, in metres. Anyone past it is not drawn at all,
   so nothing piles up against the edge, and optional rings at a third and two
   thirds give the distance a scale.
-* **Where you put it**: drag it anywhere, resize it from the corner, then lock
-  it in place. Position, size and opacity are all remembered.
+* **Placement**: adjust Left, Top, Width and Height in the Sonar tab, then
+  lock the placement. Position, size and opacity are remembered.
 
 It has its own tab in the menu.
 
@@ -524,10 +538,10 @@ offsets.cfg           game offsets (required)
 gobjects.code         the game's own instructions that reach the object array
 CMakeLists.txt
 src/
-  main.cpp              entry point, overlay window, render loop
-  menu.cpp              the settings window, a process of its own
-  sonar.cpp             the sonar window, a process of its own
-  shared.hpp            settings and status shared with those two
+  main.cpp              entry point and overlay frame callback
+  menu.cpp              settings controls for the egui menu
+  sonar.cpp             the radar drawn inside the main overlay
+  shared.hpp            sonar and menu data
   mem.hpp               process memory reads
   cheat.hpp             reader thread, entity list
   render.hpp            ESP drawing, aim assist, triggerbot
@@ -545,8 +559,9 @@ src/
   skeleton.hpp          bone hierarchy composition
   settings.hpp          settings.cfg load and save
   vmouse.hpp, .cpp      mouse output
-  x11_overlay.hpp, .cpp the overlay window and input under X11
-  colors.hpp, font.hpp  drawing helpers
+  x11_overlay.hpp, .cpp host window lookup and X11 input
+  colors.hpp, hud.hpp   colours and rendering interface
+overlay/src/            Rust X11 window, egui menu, HUD and Glow outline pass
   offsets.hpp           fixed engine layout constants
   runtime_offsets.hpp   offsets.cfg loader
   gobjects_direct.hpp   object array decoding
@@ -559,7 +574,9 @@ kmod/
   Makefile
 ```
 
-`settings.cfg` is created the first time the tool exits.
+Umbra loads an existing local `settings.cfg` at startup. If the file is missing,
+the first successful save creates it. Settings, backups, logs, and personal
+calibration files stay local and are excluded from Git.
 
 ---
 
@@ -571,20 +588,19 @@ beside the binary.
 **`offsets.cfg is present but incomplete`**: the offsets it names are zero. The
 game has most likely updated; re-derive them.
 
-**Nothing appears on screen, but the log looks healthy**: the game is probably in
-Fullscreen, which lets nothing draw over it. Switch it to Windowed mode. The
-log line `game window at X,Y WxH - overlay will match` confirms the
-overlay found and matched the window.
+**The HUD is missing.** Check that the client is mapped on the same X11 display
+as Umbra. The overlay stays transparent until it can match the client bounds.
+It requires an ARGB visual and a compositor for desktop transparency.
 
-**The overlay eats your mouse clicks**: libXext was missing when you built, so
-click-through is compiled out. The configure step warns about this; look for
-`XShape click-through: enabled`. Install `libxext`/`libxext-dev` and rebuild.
+**The overlay takes clicks.** Press Insert to close the settings panel.
+The X11 input region is empty while the panel is closed.
+
 
 **Overlay in the wrong place, or clicks not passing through**: the overlay needs
 X11. Under Wayland, force XWayland:
 
 ```bash
-DISPLAY=:0 WAYLAND_DISPLAY= ./run.sh
+./run.sh  # Uses the XWayland DISPLAY assigned by the compositor.
 ```
 
 **Game not found**: pass the PID directly. Under Proton the process is

@@ -10,24 +10,20 @@
 #include "fire.hpp"
 #include "runtime_offsets.hpp"
 #include "settings.hpp"
+#include "ui_state.hpp"
 #include "x11_overlay.hpp"
 #include "shared.hpp"
-#include "font.hpp"
-
-#include <raylib.h>
-#include <rlgl.h>
+#include "hud.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <thread>
 #include <csignal>
-#include <sys/wait.h>
 #include <unistd.h>
 
-// Each of these runs as its own process, with its own ordinary window.
-int menuMain(SharedState* sh);
-int sonarMain(SharedState* sh);
+void drawSettingsPanel(const Status& st);
+void drawSonar(const SonarFrame& frame);
 
 // Clean shutdown on Ctrl-C
 static void sigHandler(int) { g_running = false; }
@@ -49,8 +45,6 @@ static const char* gameNameIn(pid_t pid) {
             if (line.find(n) != std::string::npos) return n;
     return kGameNames[0];
 }
-static constexpr int            kWindowW    = 1920;
-static constexpr int            kWindowH    = 1080;
 
 // parse --pid <N> or env GAME_PID
 static pid_t parseForcedPID(int argc, char* argv[]) {
@@ -73,13 +67,13 @@ static pid_t parseForcedPID(int argc, char* argv[]) {
 }
 
 // Everything the menu shows that is not a setting it can edit itself.
-static void publishStatus(SharedState* sh) {
+static Status menuStatus() {
     Status st;
     st.entityCount     = g_entityCount;
     st.aimTargetCnt    = g_aimTargetCnt;
     st.visVisibleCnt   = g_visVisibleCnt;
     st.visHiddenCnt    = g_visHiddenCnt;
-    st.fps             = GetFPS();
+    st.fps             = hud::frame.fps;
     st.trigOnTargetPx  = g_trigOnTargetPx;
     st.trigOnTargetTol = g_trigOnTargetTol;
     st.camFov          = g_camView.FOV;
@@ -117,8 +111,7 @@ static void publishStatus(SharedState* sh) {
     st.usingKmod       = g_mem.usingKmod()      ? 1 : 0;
     st.vmouseReady     = g_vmouse.ready()       ? 1 : 0;
     st.vmouseKernel    = g_vmouse.usingKernel() ? 1 : 0;
-    sh->status = st;
-    sh->statusGen.fetch_add(1, std::memory_order_release);
+    return st;
 }
 
 // The button that works rapid fire, read for its thread.
@@ -221,7 +214,7 @@ static void rapidThread() {
 // Enemy positions relative to the local player, plus which way it is facing.
 // Squadmates are deliberately absent: the sonar is for what you cannot see.
 // Spectators too: there is nobody there to see.
-static void publishSonar(SharedState* sh) {
+static void renderSonar() {
     SonarFrame f;
     {
         std::lock_guard<std::mutex> lk(g_camMtx);
@@ -244,8 +237,7 @@ static void publishSonar(SharedState* sh) {
             b.cls   = classFromMaxHealth(e.maxHealth);
         }
     }
-    sh->sonar = f;
-    sh->sonarGen.fetch_add(1, std::memory_order_release);
+    drawSonar(f);
 }
 
 int main(int argc, char* argv[]) {
@@ -292,35 +284,16 @@ int main(int argc, char* argv[]) {
         if (!g_running) return 1;
     }
 
-    // The menu is a separate process with an ordinary window. Its mapping is
-    // created here, before the fork, so both sides inherit it and there is no
-    // named object to clean up. Forking before any X or GL call keeps each
-    // process's graphics state entirely its own.
-    SharedState* shared = sharedCreate();
-    SettingsMirror settings;
-    pid_t menuPid = -1, sonarPid = -1;
-    if (!shared) {
-        printf("[main] shared mapping failed; running without the menu\n");
-    } else {
-        shared->gamePid = (int32_t)g_mem.pid;
-        sharedWriteFields(shared);
-        settings.gen = shared->settingsGen.load();
-        mirrorCapture(settings);
-        menuPid = fork();
-        if (menuPid == 0) _exit(menuMain(shared));
-        if (menuPid < 0)
-            printf("[main] could not start the menu process (%s)\n", strerror(errno));
-
-        sonarPid = fork();
-        if (sonarPid == 0) _exit(sonarMain(shared));
-        if (sonarPid < 0)
-            printf("[main] could not start the sonar process (%s)\n", strerror(errno));
-    }
-
     // Virtual pointer for aim assist. A SEPARATE device, so the real mouse keeps
     // working and its movement sums with ours - the assist can be fought.
     uintptr_t GWorld = 0;          // unused at runtime; reader ignores it
-    g_vmouse.open();
+    const char* noMouse = std::getenv("UMBRA_NO_MOUSE");
+    const bool mouseEnabled = !(noMouse && std::strcmp(noMouse, "1") == 0);
+    if (mouseEnabled) {
+        g_vmouse.open();
+    } else {
+        printf("[input] passive mode: mouse device and input workers disabled\n");
+    }
     // One left button for the triggerbot and rapid fire. While the hand's own
     // is being kept by the module a click goes out through the second pointer,
     // and a release always goes the way its press went.
@@ -332,123 +305,45 @@ int main(int argc, char* argv[]) {
         else        g_vmouse.press(down);
     });
 
-    // 2. Transparent overlay window
     const bool haveX11 = ovl::init();
 
-    int ox = 0, oy = 0, ow = kWindowW, oh = kWindowH;
-    if (haveX11) {
-        if (ovl::gameRect(g_mem.pid, ox, oy, ow, oh))
-            printf("[x11] game window at %d,%d %dx%d - overlay will match\n",
-                   ox, oy, ow, oh);
-        else
-            printf("[x11] WARNING: game window not found; overlay at 0,0 %dx%d\n",
-                   ow, oh);
-    }
-
-    // FLAG_MSAA_4X_HINT is deliberately absent. Asking for multisampling makes
-    // GLFW pick a multisample framebuffer config, and none of those carry an
-    // alpha channel here: the window comes back at depth 24 instead of 32 and
-    // the overlay is an opaque black rectangle over the game.
-    // HIDDEN matters as much as the rest: a window that is mapped even for an
-    // instant as an ordinary one is activated by the window manager, and that
-    // deactivates the game and makes it release the cursor. It is mapped in
-    // adoptOwnWindow, once it is already override-redirect and invisible to the
-    // window manager. ALWAYS_RUN keeps WindowShouldClose from blocking if the
-    // window is ever taken for minimized.
-    SetConfigFlags(FLAG_WINDOW_TRANSPARENT | FLAG_WINDOW_UNDECORATED |
-                   FLAG_WINDOW_TOPMOST | FLAG_WINDOW_MOUSE_PASSTHROUGH |
-                   FLAG_WINDOW_HIDDEN | FLAG_WINDOW_ALWAYS_RUN);
-    SetTraceLogLevel(LOG_WARNING);
-    InitWindow(ow, oh, "TheFinals");
-    if (!IsWindowReady()) {
-        printf("[main] could not create the overlay window\n");
-        return 1;
-    }
-    // End quits the overlay; raylib would otherwise also quit on ESC, which is
-    // the game's own menu key.
-    SetExitKey(KEY_NULL);
-    SetTargetFPS(60);
-
-    if (haveX11) {
-        ovl::adoptOwnWindow("TheFinals");
-        ovl::moveResize(ox, oy, ow, oh);
-        ovl::focusGame(g_mem.pid);
-    }
-
-    // raylib's BLEND_ALPHA uses the source alpha as the destination factor on
-    // the alpha channel too, so a 67%-opaque box lands in the framebuffer at
-    // 44% and the overlay reads washed out over the game. Keeping the colour
-    // factors and using GL_ONE for source alpha composites to the value the
-    // opacity slider actually asks for.
-    rlSetBlendFactorsSeparate(RL_SRC_ALPHA, RL_ONE_MINUS_SRC_ALPHA,
-                              RL_ONE, RL_ONE_MINUS_SRC_ALPHA,
-                              RL_FUNC_ADD, RL_FUNC_ADD);
-
-    // 3. Font
-    Font font = loadUiFont();
-
-    // 4. Start reader thread
+    // Start the workers before entering the eframe event loop.
     std::thread reader(readerThread, GWorld);
-    std::thread rapid(rapidThread);
+    std::thread rapid;
+    if (mouseEnabled) rapid = std::thread(rapidThread);
 
-    // 5. Hand the cursor back to the game. Set UMBRA_NO_CYCLE=1 to skip it.
-    if (haveX11 && !getenv("UMBRA_NO_CYCLE"))
-        ovl::cycleGameWindow(g_mem.pid);
-
-    // 6. Main render loop
     unsigned long frames = 0;
-    while (!WindowShouldClose() && g_running) {
+    bool menuVisible = false;
+    Shortcut insert, end, home, mark;
+    SettingsSave autosave(settingsFingerprint());
+    const bool overlayOk = haveX11 && hud::run(g_mem.pid, [](hud::Bounds* b) {
+        return ovl::gameRect(g_mem.pid, b->x, b->y, b->width, b->height, b->sibling, b->client);
+    }, [&] {
+        if (!g_running) return false;
         ++frames;
-
-        if (haveX11) {
-            // Follow the game window. Half a second between checks is plenty
-            // for an alt-tab or a resolution change and costs nothing.
-            static int geomTick = 0;
-            if ((geomTick++ % 30) == 0) {
-                int gx = 0, gy = 0, gw = 0, gh = 0;
-                if (ovl::gameRect(g_mem.pid, gx, gy, gw, gh)) {
-                    static int lx = -1, ly = -1, lw = 0, lh = 0;
-                    // SetWindowSize keeps raylib's own screen size and GL
-                    // viewport in step, which the projection depends on, so it
-                    // only runs when the size really changed.
-                    if (gw != lw || gh != lh) SetWindowSize(gw, gh);
-                    if (gx != lx || gy != ly || gw != lw || gh != lh) {
-                        printf("[x11] overlay -> %d,%d %dx%d (game window)\n",
-                               gx, gy, gw, gh);
-                        lx = gx; ly = gy; lw = gw; lh = gh;
-                    }
-                    // Re-asserted every tick, not only when the game moves: a
-                    // window manager releasing a window it was managing puts it
-                    // back where it had it about a second later, and any drift
-                    // offsets the entire ESP by exactly that much.
-                    ovl::moveResize(gx, gy, gw, gh);
-                }
+        {
+            menuVisible = hud::frame.interactive;
+            const bool focused = hud::frame.shortcuts;
+            auto pressed = [&](Shortcut& shortcut, int key) {
+                return shortcut.pressed(focused, focused && ovl::keyDown(key));
+            };
+            if (pressed(insert, ovl::KeyInsert)) {
+                menuVisible = !menuVisible;
+                if (!hud::hud_input(hud::frame.canvas, menuVisible)) menuVisible = false;
             }
-            ovl::raise();
-            // End quits. Polled rather than read from the window's event queue,
-            // which only ever fills while the menu holds the pointer grab.
-            if (ovl::keyDown(ovl::KeyEnd)) g_running = false;
-
-            // HOME toggles aim assist; the selected mouse button is the fire
-            // condition.
-            static bool prevHome = false;
-            const bool nowHome = ovl::keyDown(ovl::KeyHome);
-            if (nowHome && !prevHome) {
+            if (pressed(end, ovl::KeyEnd)) g_running = false;
+            if (pressed(home, ovl::KeyHome)) {
                 g_aimEnabled = !g_aimEnabled;
                 printf("[aim] %s (HOME)\n", g_aimEnabled ? "ENABLED" : "disabled");
             }
-            prevHome = nowHome;
 
             // PAGE DOWN bookmarks the moment in vis.log, with what every
             // player's stamps read then, for a verdict that looked wrong; and
             // in rapid.log, for a shot that should not have come.
-            static bool prevMark = false;
-            const bool nowMark = ovl::keyDown(ovl::KeyPageDown);
-            if (nowMark && !prevMark) {
+            if (pressed(mark, ovl::KeyPageDown)) {
                 g_visMarkSeq.fetch_add(1, std::memory_order_relaxed);
                 if (g_rapidEnabled) g_fireLog.say("PAGE DOWN");
             }
-            prevMark = nowMark;
 
             // Rapid fire's clicks would read here as the fire button going
             // down and up many times a second, and an aim that pulls while it
@@ -466,7 +361,7 @@ int main(int argc, char* argv[]) {
             // drag away the pointer that is working the menu. Both come back
             // the moment it closes. The buttons are still followed above, so
             // closing the menu on a held one is not a fresh press.
-            const bool forGame = !(shared && shared->menuVisible.load(std::memory_order_relaxed));
+            const bool forGame = !menuVisible;
             g_aimHeld  = forGame && ((g_aimButton == 1) ? lmb
                                    : (g_aimButton == 2) ? (lmb || rmb)
                                                         : rmb);  // RMB = ADS default
@@ -546,74 +441,31 @@ int main(int argc, char* argv[]) {
                 prevAim = g_aimHeld;
             }
 
-            // INSERT belongs to the menu process; this window never takes
-            // focus and never stops being click-through.
         }
 
-        if (shared) {
-            // Takes what the menu changed, publishes what HOME changed here.
-            sharedSync(shared, settings);
-            publishStatus(shared);
-            if (g_sonarEnabled) publishSonar(shared);
-        }
+        if (!autosave.update(settingsFingerprint(), std::chrono::steady_clock::now(),
+                             [] { return saveSettings(); }))
+            fprintf(stderr, "[settings] save failed, retrying in three seconds\n");
 
-        // Settings are only as safe as the last time they were written, and a
-        // tool that goes down with the game never reaches the write at the end.
-        // Anything changed here or in the menu is put on disk a few seconds
-        // later instead, once it has stopped changing.
-        {
-            static uint64_t seen = settingsFingerprint();
-            static auto changedAt = std::chrono::steady_clock::now();
-            static bool pending = false;
-            const uint64_t now = settingsFingerprint();
-            const auto t = std::chrono::steady_clock::now();
-            if (now != seen) {
-                seen = now;
-                changedAt = t;
-                pending = true;
-            } else if (pending && t - changedAt > std::chrono::seconds(3)) {
-                saveSettings();
-                pending = false;
+        if (hud::frame.canvas) {
+            renderFrame();
+            if (g_sonarEnabled) renderSonar();
+            if (menuVisible) {
+                drawSettingsPanel(menuStatus());
             }
         }
-
-        BeginDrawing();
-            ClearBackground(BLANK);               // transparent, not black
-            BeginBlendMode(BLEND_CUSTOM_SEPARATE);
-                renderFrame(font);
-            EndBlendMode();
-        EndDrawing();
-    }
+        return (bool)g_running;
+    });
 
     printf("[loop] exited after %lu frames\n", frames);
 
-    // 7. Cleanup
+    // Cleanup
     g_running = false;
     if (reader.joinable()) reader.join();
     if (rapid.joinable()) rapid.join();
     body::shutdown();        // a mesh mid-read must finish before memory goes
-    if (shared) {
-        // Let each publish any last edit and go. Never an unbounded wait: a
-        // child that does not answer must not keep the overlay alive.
-        const pid_t children[2] = { menuPid, sonarPid };
-        for (pid_t child : children) {
-            if (child <= 0) continue;
-            kill(child, SIGTERM);
-            bool reaped = false;
-            for (int i = 0; i < 200 && !reaped; i++) {
-                if (waitpid(child, nullptr, WNOHANG) == child) reaped = true;
-                else usleep(5000);
-            }
-            if (!reaped) { kill(child, SIGKILL); waitpid(child, nullptr, 0); }
-        }
-        // The children's settings live in the mapping, so they survive them
-        // exiting; take the final state before it is written to disk.
-        sharedReadFields(shared);
-    }
-    saveSettings();          // come back next launch the way the user left it
-    if (font.texture.id != GetFontDefault().texture.id) UnloadFont(font);
-    outline::unload();       // its mask and shader belong to the window's context
-    CloseWindow();
+    const bool saved = saveSettings();
+    if (!saved) fprintf(stderr, "[settings] could not save settings on exit\n");
     ovl::shutdown();
 
     if (g_mem.usingKmod())
@@ -623,6 +475,6 @@ int main(int argc, char* argv[]) {
     else
         printf("[mem] backend was process_vm_readv the whole run (no module)\n");
 
-    printf("[main] clean exit.\n");
-    return 0;
+    if (overlayOk && saved) printf("[main] clean exit.\n");
+    return overlayOk && saved ? 0 : 1;
 }
